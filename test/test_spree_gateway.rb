@@ -1,0 +1,269 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class TestSpreeGateway < Minitest::Test
+  MockLineItem = Struct.new(:name, :quantity, :price, :description, keyword_init: true)
+  MockOrder = Struct.new(:number, :total, :currency, :user_id, :line_items, keyword_init: true)
+  MockSpreePayment = Struct.new(:number, :amount, keyword_init: true)
+
+  def make_gateway
+    SpreePaymos::Gateway.new(
+      project_id: "prj_spree_1",
+      api_key: "pk_test_spree_key",
+      api_secret: "sk_test_spree_secret",
+      webhook_secret: "whsec_spree_secret",
+      previous_webhook_secret: "whsec_spree_prev",
+      customer_fee_percent: 0
+    )
+  end
+
+  def test_spree_gateway_conventions_and_redacted_inspect
+    gw = make_gateway
+    assert_equal "paymos", gw.method_type
+    assert_nil gw.payment_source_class
+    assert_equal false, gw.source_required?
+    # C-3: auto_capture? MUST be false so Spree calls authorize! and leaves payment pending until webhook.
+    assert_equal false, gw.auto_capture?
+    assert_equal true, gw.test_mode?
+    assert_equal "prj_spree_1", gw.preferred_project_id
+    assert_equal "whsec_spree_secret", gw.preferred_webhook_secret
+    assert_equal "whsec_spree_prev", gw.preferred_previous_webhook_secret
+
+    inspected = gw.inspect
+    refute_includes inspected, "sk_test_spree_secret"
+    refute_includes inspected, "whsec_spree_secret"
+    assert_includes inspected, "pk_test_****"
+  end
+
+  def test_create_invoice_for_order_void_cancel_and_credit_via_mock_transport
+    captured = []
+    mock_transport = lambda do |method, url, headers, body_bytes, _timeout, _max_bytes|
+      captured << { method: method, url: url, headers: headers, body: body_bytes ? JSON.parse(body_bytes) : nil }
+      case [method, URI.parse(url).path]
+      when ["POST", "/v1/invoices"]
+        SpreePaymos::Client::HttpResponse.new(
+          status: 201,
+          body: JSON.generate(
+            "invoice_id" => "inv_spree_order_1",
+            "project_id" => "prj_spree_1",
+            "status" => "awaiting_client",
+            "payment_url" => "https://checkout.paymos.io/invoice/inv_spree_order_1"
+          ),
+          headers: {}
+        )
+      when ["POST", "/v1/invoices/inv_spree_order_1/cancel"]
+        SpreePaymos::Client::HttpResponse.new(
+          status: 200,
+          body: JSON.generate("invoice_id" => "inv_spree_order_1", "status" => "cancelled"),
+          headers: {}
+        )
+      when ["POST", "/v1/refunds"]
+        SpreePaymos::Client::HttpResponse.new(
+          status: 201,
+          body: JSON.generate(
+            "withdrawal_id" => "wdr_spree_ref_1",
+            "invoice_id" => "inv_spree_order_1",
+            "mode" => "full",
+            "status" => "created"
+          ),
+          headers: {}
+        )
+      else
+        SpreePaymos::Client::HttpResponse.new(status: 404, body: "{}", headers: {})
+      end
+    end
+
+    gw = make_gateway
+    api_client = gw.client(transport: mock_transport, clock: -> { 1_700_000_000 })
+
+    order = MockOrder.new(
+      number: "R987654321",
+      total: BigDecimal("59.00"),
+      currency: "USD",
+      user_id: 42,
+      line_items: [
+        MockLineItem.new(name: "Studio Pro", quantity: 2, price: BigDecimal("24.50"), description: "One-month access"),
+        MockLineItem.new(name: "Priority Support", quantity: 1, price: BigDecimal("10.00"), description: nil)
+      ]
+    )
+    payment = MockSpreePayment.new(number: "P112233", amount: BigDecimal("59.00"))
+
+    invoice = gw.create_invoice_for_order(order, payment: payment, api_client: api_client)
+    assert_equal "inv_spree_order_1", invoice["invoice_id"]
+    assert_equal "https://checkout.paymos.io/invoice/inv_spree_order_1", invoice["payment_url"]
+
+    req_body = captured.first[:body]
+    assert_equal "prj_spree_1", req_body["project_id"]
+    assert_equal "59.00", req_body["amount"]
+    assert_equal "USD", req_body["currency"]
+    assert_equal "R987654321-P112233", req_body["external_order_id"]
+    assert_equal 0, req_body["customer_fee_percent"]
+    assert_equal "spree-user-42", req_body["client_id"]
+    assert_equal 2, req_body["products"].length
+    assert_empty(req_body.keys - SpreePaymos::Catalog::INVOICE_CREATE_ALLOWED_FIELDS)
+
+    # void / cancel sends POST /v1/invoices/{id}/cancel with required reason
+    void_resp = gw.cancel("inv_spree_order_1", payment, api_client: api_client)
+    assert void_resp.success?
+    assert_equal "inv_spree_order_1", void_resp.authorization
+    assert_equal({ "reason" => "Spree payment P112233 cancelled" }, captured[1][:body])
+
+    # H-12: cancel(response_code, reason: "...") with keyword options works without payment argument
+    kw_cancel_resp = gw.cancel("inv_spree_order_1", reason: "Out of stock", api_client: api_client)
+    assert kw_cancel_resp.success?
+    assert_equal({ "reason" => "Out of stock" }, captured[2][:body])
+
+    # credit triggers server-calculated POST /v1/refunds WITHOUT amount/address fields
+    credit_resp = gw.credit(5900, "inv_spree_order_1", external_order_id: "spree-refund-99", api_client: api_client)
+    assert credit_resp.success?
+    assert_equal "wdr_spree_ref_1", credit_resp.authorization
+    assert_equal(
+      { "invoice_id" => "inv_spree_order_1", "mode" => "full", "external_order_id" => "spree-refund-99" },
+      captured[3][:body]
+    )
+  end
+
+  def test_c3_authorize_creates_pending_invoice_and_purchase_fails_closed_unless_settled
+    statuses = {
+      "inv_unpaid_1" => "awaiting_payment",
+      "inv_paid_1" => "paid",
+      "inv_over_1" => "paid_over"
+    }
+    mock_transport = lambda do |method, url, _headers, _body_bytes, _timeout, _max_bytes|
+      path = URI.parse(url).path
+      if method == "POST" && path == "/v1/invoices"
+        SpreePaymos::Client::HttpResponse.new(
+          status: 201,
+          body: JSON.generate(
+            "invoice_id" => "inv_unpaid_1",
+            "status" => "awaiting_client",
+            "payment_url" => "https://checkout.paymos.io/invoice/inv_unpaid_1"
+          ),
+          headers: {}
+        )
+      elsif method == "GET" && path.start_with?("/v1/invoices/")
+        inv_id = path.delete_prefix("/v1/invoices/")
+        SpreePaymos::Client::HttpResponse.new(
+          status: 200,
+          body: JSON.generate(
+            "invoice_id" => inv_id,
+            "status" => statuses.fetch(inv_id, "awaiting_payment"),
+            "payment_url" => "https://checkout.paymos.io/invoice/#{inv_id}"
+          ),
+          headers: {}
+        )
+      else
+        SpreePaymos::Client::HttpResponse.new(status: 404, body: "{}", headers: {})
+      end
+    end
+
+    gw = make_gateway
+    api_client = gw.client(transport: mock_transport, clock: -> { 1_700_000_000 })
+
+    # authorize creates pending invoice and succeeds for pending Spree authorization
+    auth_resp = gw.authorize(4700, nil, currency: "USD", order_id: "R100", api_client: api_client)
+    assert auth_resp.success?
+    assert_equal "inv_unpaid_1", auth_resp.authorization
+
+    # purchase without an invoice_id MUST fail closed (never mark unpaid order paid!)
+    purch_no_id = gw.purchase(4700, nil, currency: "USD", order_id: "R100", api_client: api_client)
+    refute purch_no_id.success?
+
+    # purchase with an unsettled invoice_id MUST fail closed
+    purch_unpaid = gw.purchase(4700, nil, invoice_id: "inv_unpaid_1", api_client: api_client)
+    refute purch_unpaid.success?
+
+    # purchase succeeds ONLY when invoice is verified paid or paid_over
+    assert gw.purchase(4700, nil, invoice_id: "inv_paid_1", api_client: api_client).success?
+    assert gw.purchase(4700, nil, invoice_id: "inv_over_1", api_client: api_client).success?
+  end
+
+  def test_m17_spree_gateway_and_payment_method_fallback_sti_naming_and_registration
+    # 1. Spree::Gateway present -> const_set BEFORE preference declarations, registers in BOTH registries
+    stub_spree = Module.new do
+      class << self
+        attr_accessor :payment_methods
+      end
+    end
+    stub_spree.payment_methods = []
+
+    names_during_preference = []
+    stub_gateway_base = Class.new do
+      define_singleton_method(:preference) do |pref_name, type, **opts|
+        names_during_preference << name
+        @defined_preferences ||= {}
+        @defined_preferences[pref_name] = { type: type, opts: opts }
+      end
+
+      def self.defined_preferences
+        @defined_preferences || {}
+      end
+    end
+    stub_spree.const_set(:Gateway, stub_gateway_base)
+
+    Object.const_set(:Spree, stub_spree) unless Object.const_defined?(:Spree, false)
+
+    begin
+      klass = SpreePaymos::Gateway.define_spree_gateway!
+      refute_nil klass
+      assert_equal Spree::Gateway::Paymos, klass
+      assert klass < Spree::Gateway
+      # M-17: Class name MUST already be bound when preference declarations execute
+      assert(names_during_preference.all? { |n| n == "Spree::Gateway::Paymos" })
+
+      prefs = klass.defined_preferences
+      %i[project_id api_key api_secret webhook_secret previous_webhook_secret webhook_tolerance_seconds customer_fee_percent].each do |p|
+        assert prefs.key?(p), "Missing Spree preference #{p}"
+      end
+
+      instance = klass.new
+      assert_equal "paymos", instance.method_type
+      assert_nil instance.payment_source_class
+      assert_equal false, instance.auto_capture?
+
+      app_methods = []
+      spree_cfg = Struct.new(:payment_methods).new(app_methods)
+      app_cfg = Struct.new(:spree).new(spree_cfg)
+      fake_app = Struct.new(:config).new(app_cfg)
+
+      SpreePaymos::EngineRegistration.register_payment_method(fake_app)
+      assert_equal [Spree::Gateway::Paymos], app_methods
+      assert_equal [Spree::Gateway::Paymos], Spree.payment_methods
+    ensure
+      Object.send(:remove_const, :Spree) if Object.const_defined?(:Spree, false) && Object.const_get(:Spree).equal?(stub_spree)
+    end
+
+    # 2. Spree 5 fallback when Spree::Gateway is absent and only Spree::PaymentMethod exists
+    stub_spree_v5 = Module.new do
+      class << self
+        attr_accessor :payment_methods
+      end
+    end
+    stub_spree_v5.payment_methods = []
+
+    pm_names_during_preference = []
+    stub_pm_base = Class.new do
+      define_singleton_method(:preference) do |pref_name, type, **opts|
+        pm_names_during_preference << name
+        @defined_preferences ||= {}
+        @defined_preferences[pref_name] = { type: type, opts: opts }
+      end
+    end
+    stub_spree_v5.const_set(:PaymentMethod, stub_pm_base)
+    Object.const_set(:Spree, stub_spree_v5)
+
+    begin
+      pm_klass = SpreePaymos::Gateway.define_spree_gateway!
+      assert_equal Spree::PaymentMethod::Paymos, pm_klass
+      assert pm_klass < Spree::PaymentMethod
+      assert_equal true, pm_klass.third_party?
+      assert(pm_names_during_preference.all? { |n| n == "Spree::PaymentMethod::Paymos" })
+
+      SpreePaymos::EngineRegistration.register_payment_method(nil)
+      assert_equal [Spree::PaymentMethod::Paymos], Spree.payment_methods
+    ensure
+      Object.send(:remove_const, :Spree) if Object.const_defined?(:Spree, false) && Object.const_get(:Spree).equal?(stub_spree_v5)
+    end
+  end
+end

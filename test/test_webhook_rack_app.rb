@@ -1,0 +1,522 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class TestWebhookRackApp < Minitest::Test
+  SECRET = "whsec_primary_test_secret"
+  PREV_SECRET = "whsec_previous_test_secret"
+  NOW = 1_700_000_000
+
+  MockPayment = Struct.new(:number, :state, :amount, :currency, :response_code, :paymos_metadata, keyword_init: true) do
+    def complete!
+      raise "StateMachines::InvalidTransition" if state == "void"
+
+      self.state = "completed"
+    end
+
+    def failure!
+      raise "StateMachines::InvalidTransition" if state == "failed"
+
+      self.state = "failed"
+    end
+
+    def void!
+      self.state = "void"
+    end
+
+    def save!
+      true
+    end
+  end
+
+  MockRefund = Struct.new(:transaction_id, :state, :paymos_metadata, keyword_init: true) do
+    def save!
+      true
+    end
+  end
+
+  # Streaming IO double that tracks total bytes read so we prove the 1 MiB cap stops reading early.
+  class CountingStreamIO
+    attr_reader :bytes_read
+
+    def initialize(total_bytes)
+      @remaining = total_bytes
+      @bytes_read = 0
+    end
+
+    def read(length = nil)
+      return nil if @remaining <= 0
+
+      chunk_size = length ? [length, @remaining].min : @remaining
+      @remaining -= chunk_size
+      @bytes_read += chunk_size
+      ("x" * chunk_size).b
+    end
+  end
+
+  def build_env(method: "POST", body: "", headers: {}, content_length: nil, io: nil)
+    raw = body.b
+    env = {
+      "REQUEST_METHOD" => method,
+      "PATH_INFO" => "/webhooks/paymos",
+      "rack.input" => io || StringIO.new(raw)
+    }
+    env["CONTENT_LENGTH"] = content_length.nil? ? raw.bytesize.to_s : content_length
+    headers.each do |k, v|
+      rack_key = k.start_with?("HTTP_") ? k : "HTTP_#{k.upcase.tr("-", "_")}"
+      env[rack_key] = v
+    end
+    env
+  end
+
+  def signed_payload(event_hash, secret: SECRET, timestamp: NOW, secondary_secret: nil)
+    body = JSON.generate(event_hash)
+    sig = SpreePaymos::Webhook.build_signature_header(
+      secret: secret,
+      timestamp: timestamp,
+      raw_body: body,
+      secondary_secret: secondary_secret
+    )
+    [body, sig]
+  end
+
+  def assert_problem_response(status, headers, body_parts, expected_status:, expected_code:)
+    assert_equal expected_status, status
+    assert_equal "application/problem+json; charset=utf-8", headers["content-type"]
+    assert_equal "nosniff", headers["x-content-type-options"]
+    assert_equal "no-store", headers["cache-control"]
+    parsed = JSON.parse(body_parts.join)
+    assert_equal expected_status, parsed["status"]
+    assert_equal expected_code, parsed["code"]
+    assert_equal "https://paymos.io/docs/errors/codes##{expected_code}", parsed["type"]
+    refute parsed.key?("error")
+    parsed
+  end
+
+  def test_non_post_returns_405_with_allow_post_and_rfc9457_headers
+    app = SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, clock: -> { NOW })
+    status, headers, body = app.call(build_env(method: "GET"))
+    assert_problem_response(status, headers, body, expected_status: 405, expected_code: "method_not_allowed")
+    assert_equal "POST", headers["allow"]
+  end
+
+  def test_bounded_1mib_streaming_cap_and_malformed_content_length
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      max_body_bytes: 1_048_576,
+      clock: -> { NOW }
+    )
+
+    # Malformed Content-Length (including CR/LF/NUL per L-18) -> 400
+    ["abc", "10\r\n", "10\n", "10\x00", "-5"].each do |bad_cl|
+      status, headers, body = app.call(build_env(body: "{}", content_length: bad_cl))
+      assert_problem_response(status, headers, body, expected_status: 400, expected_code: "invalid_content_length")
+    end
+
+    # Content-Length > 1 MiB -> 413 without even reading rack.input
+    huge_io = CountingStreamIO.new(5_000_000)
+    status, headers, body = app.call(build_env(content_length: "1048577", io: huge_io))
+    assert_problem_response(status, headers, body, expected_status: 413, expected_code: "payload_too_large")
+    assert_equal 0, huge_io.bytes_read
+
+    # Streaming chunked body (no Content-Length) > 1 MiB aborts immediately after 1 MiB + 1 byte!
+    stream_io = CountingStreamIO.new(10_000_000)
+    status, headers, body = app.call(build_env(content_length: "", io: stream_io))
+    assert_problem_response(status, headers, body, expected_status: 413, expected_code: "payload_too_large")
+    assert_equal 1_048_577, stream_io.bytes_read
+  end
+
+  def test_no_secret_presence_oracle_uniform_401_and_rfc9110_header_checks
+    event = {
+      "event_id" => "evt_oracle_1",
+      "event_type" => "invoice.paid",
+      "version" => 1,
+      "occurred_at" => NOW,
+      "data" => { "invoice_id" => "inv_1", "status" => "paid" }
+    }
+    body, sig = signed_payload(event)
+
+    # H-9: Eager ConfigurationError on invalid static config at boot
+    assert_raises(SpreePaymos::ConfigurationError) { SpreePaymos::WebhookRackApp.new(webhook_secret: nil) }
+    assert_raises(SpreePaymos::ConfigurationError) { SpreePaymos::WebhookRackApp.new(webhook_secret: "not_a_whsec") }
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, previous_webhook_secret: "bad_prev")
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, tolerance_seconds: -1)
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, tolerance_seconds: 86_401)
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, max_body_bytes: 32)
+    end
+    # R2-L1: Combined static primary + previous secrets exceeding MAX_WEBHOOK_SECRETS (8 + 1 = 9) fails fast
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(
+        webhook_secret: (1..8).map { |idx| "whsec_static_#{idx}" },
+        previous_webhook_secret: "whsec_static_9"
+      )
+    end
+
+    # H-9: Dynamic callable secret resolvers that return nil, invalid secret, or raise
+    # MUST return the exact same uniform 401 invalid_signature (zero secret-presence oracle).
+    unconfigured_app = SpreePaymos::WebhookRackApp.new(webhook_secret: -> { nil }, clock: -> { NOW })
+    bad_secret_app = SpreePaymos::WebhookRackApp.new(webhook_secret: -> { "not_a_whsec" }, clock: -> { NOW })
+    raising_secret_app = SpreePaymos::WebhookRackApp.new(webhook_secret: -> { raise "secret store down" }, clock: -> { NOW })
+    valid_app = SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, clock: -> { NOW })
+
+    r_unconf = unconfigured_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    r_bad_cfg = bad_secret_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    r_raise_cfg = raising_secret_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    r_missing = valid_app.call(build_env(body: body, headers: {}))
+    r_wrong = valid_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => "t=#{NOW},v1=#{"0" * 64}" }))
+
+    # Reject alias header (built dynamically) even if valid header is missing or present!
+    alias_header = "HTTP_X_PAYMOS_" + "SIGNATURE"
+    r_alias = valid_app.call(build_env(body: body, headers: { alias_header => sig }))
+    r_alias_both = valid_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig, alias_header => sig }))
+
+    # Reject duplicate signature header array
+    r_dup = valid_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => [sig, sig] }))
+
+    # ALL of these MUST produce the byte-identical uniform 401 RFC 9457 ProblemDetails!
+    baseline = r_wrong
+    [r_unconf, r_bad_cfg, r_raise_cfg, r_missing, r_wrong, r_alias, r_alias_both, r_dup].each do |resp|
+      assert_problem_response(resp[0], resp[1], resp[2], expected_status: 401, expected_code: "invalid_signature")
+      assert_equal baseline[2].join, resp[2].join
+    end
+  end
+
+  def test_tolerance_zero_and_dual_secret_rotation
+    event = {
+      "event_id" => "evt_rot_1",
+      "event_type" => "invoice.paid",
+      "version" => 1,
+      "occurred_at" => NOW,
+      "data" => { "invoice_id" => "inv_rot_1", "status" => "paid" }
+    }
+
+    # tolerance_seconds: 0 accepts exact timestamp match and rejects 1s skew
+    zero_tol_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      previous_webhook_secret: PREV_SECRET,
+      tolerance_seconds: 0,
+      clock: -> { NOW }
+    )
+
+    body_exact, sig_prev = signed_payload(event, secret: PREV_SECRET, timestamp: NOW)
+    status, _, _ = zero_tol_app.call(build_env(body: body_exact, headers: { "X-Webhook-Signature" => sig_prev }))
+    assert_equal 200, status
+
+    event_skew = event.merge("event_id" => "evt_rot_2")
+    body_skew, sig_skew = signed_payload(event_skew, secret: SECRET, timestamp: NOW - 1)
+    status_skew, headers_skew, body_resp = zero_tol_app.call(build_env(body: body_skew, headers: { "X-Webhook-Signature" => sig_skew }))
+    assert_problem_response(status_skew, headers_skew, body_resp, expected_status: 401, expected_code: "invalid_signature")
+  end
+
+  def test_duplicate_json_keys_rejected_with_400_problem_details
+    raw_dup_json = '{"event_id":"evt_dup_k","event_id":"evt_dup_k2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    sig = SpreePaymos::Webhook.build_signature_header(secret: SECRET, timestamp: NOW, raw_body: raw_dup_json)
+    app = SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, clock: -> { NOW })
+
+    status, headers, body = app.call(build_env(body: raw_dup_json, headers: { "X-Webhook-Signature" => sig }))
+    assert_problem_response(status, headers, body, expected_status: 400, expected_code: "invalid_payload")
+  end
+
+  def test_canonical_order_transitions_binding_checks_and_paid_late_additive_only
+    payment = MockPayment.new(
+      number: "P100",
+      state: "checkout",
+      amount: BigDecimal("47.00"),
+      currency: "USD",
+      response_code: "inv_spree_1",
+      paymos_metadata: {
+        "invoice_id" => "inv_spree_1",
+        "external_order_id" => "R100-P100",
+        "currency" => "USD",
+        "is_test" => true
+      }
+    )
+    refund = MockRefund.new(
+      transaction_id: "wdr_ref_1",
+      state: "pending",
+      paymos_metadata: {
+        "withdrawal_id" => "wdr_ref_1",
+        "invoice_id" => "inv_spree_1",
+        "external_order_id" => "spree-refund-1",
+        "is_test" => true
+      }
+    )
+
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      project_id: "prj_1",
+      api_key: "pk_test_key",
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _ext_id) { inv_id == payment.response_code ? payment : nil },
+      refund_finder: ->(wdr_id, _inv_id, _ext_id) { wdr_id == refund.transaction_id ? refund : nil }
+    )
+
+    # 1. Binding mismatch (wrong is_test: false for sandbox pk_test_key) MUST NOT complete payment
+    bad_env_body, bad_env_sig = signed_payload(
+      {
+        "event_id" => "evt_bad_env",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_spree_1",
+          "project_id" => "prj_1",
+          "status" => "paid",
+          "is_test" => false,
+          "order" => { "external_id" => "R100-P100", "amount" => "47.00", "currency" => "USD" }
+        }
+      }
+    )
+    st, _, resp = app.call(build_env(body: bad_env_body, headers: { "X-Webhook-Signature" => bad_env_sig }))
+    assert_equal 200, st
+    assert_equal "binding_mismatch", JSON.parse(resp.join)["action"]
+    assert_equal "checkout", payment.state
+
+    # 2. Valid invoice.paid transitions payment -> completed
+    paid_body, paid_sig = signed_payload(
+      {
+        "event_id" => "evt_paid_1",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_spree_1",
+          "project_id" => "prj_1",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "external_id" => "R100-P100", "amount" => "47.00", "currency" => "USD" },
+          "payment" => { "network" => "TRC20", "currency" => "USDT" }
+        }
+      }
+    )
+    st, _, resp = app.call(build_env(body: paid_body, headers: { "X-Webhook-Signature" => paid_sig }))
+    assert_equal 200, st
+    assert_equal "payment_completed", JSON.parse(resp.join)["action"]
+    assert_equal "completed", payment.state
+    assert_equal "TRC20", payment.paymos_metadata["network"]
+
+    # 3. Duplicate event_id is deduplicated
+    st, _, resp = app.call(build_env(body: paid_body, headers: { "X-Webhook-Signature" => paid_sig }))
+    assert_equal 200, st
+    assert_equal true, JSON.parse(resp.join)["duplicate"]
+
+    # 4. Late invoice.expired on already-completed payment is ignored without mutating state
+    exp_body, exp_sig = signed_payload(
+      {
+        "event_id" => "evt_late_exp",
+        "event_type" => "invoice.expired",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_spree_1", "project_id" => "prj_1", "status" => "expired", "is_test" => true }
+      }
+    )
+    st, _, resp = app.call(build_env(body: exp_body, headers: { "X-Webhook-Signature" => exp_sig }))
+    assert_equal 200, st
+    assert_equal "ignored_terminal_payment", JSON.parse(resp.join)["action"]
+    assert_equal "completed", payment.state
+
+    # 5. invoice.paid_late on an expired payment records paid_late_at WITHOUT mutating payment.state
+    expired_payment = MockPayment.new(
+      number: "P200",
+      state: "failed",
+      amount: BigDecimal("20.00"),
+      currency: "USD",
+      response_code: "inv_late_1",
+      paymos_metadata: { "invoice_id" => "inv_late_1", "is_test" => true }
+    )
+    late_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      project_id: "prj_1",
+      api_key: "pk_test_key",
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { inv_id == "inv_late_1" ? expired_payment : nil }
+    )
+    late_body, late_sig = signed_payload(
+      {
+        "event_id" => "evt_paid_late_1",
+        "event_type" => "invoice.paid_late",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_late_1", "project_id" => "prj_1", "is_test" => true, "paid_late_at" => NOW }
+      }
+    )
+    st, _, resp = late_app.call(build_env(body: late_body, headers: { "X-Webhook-Signature" => late_sig }))
+    assert_equal 200, st
+    assert_equal "paid_late_noted", JSON.parse(resp.join)["action"]
+    assert_equal "failed", expired_payment.state
+    assert_equal NOW, expired_payment.paymos_metadata["paid_late_at"]
+
+    # 6. Refund delivered via withdrawal.completed updates refund record
+    ref_body, ref_sig = signed_payload(
+      {
+        "event_id" => "evt_ref_done_1",
+        "event_type" => "withdrawal.completed",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "withdrawal_id" => "wdr_ref_1",
+          "invoice_id" => "inv_spree_1",
+          "external_order_id" => "spree-refund-1",
+          "type" => "refund",
+          "status" => "completed",
+          "is_test" => true,
+          "project_id" => "prj_1"
+        }
+      }
+    )
+    st, _, resp = app.call(build_env(body: ref_body, headers: { "X-Webhook-Signature" => ref_sig }))
+    assert_equal 200, st
+    assert_equal "refund_completed", JSON.parse(resp.join)["action"]
+    assert_equal "completed", refund.state
+  end
+
+  def test_webhook_unmarks_on_not_found_and_redacts_internal_handler_errors
+    stored_payment = nil
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { stored_payment && stored_payment.response_code == inv_id ? stored_payment : nil }
+    )
+
+    body, sig = signed_payload(
+      {
+        "event_id" => "evt_race_1",
+        "event_type" => "invoice.cancelled",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_race_1", "status" => "cancelled" }
+      }
+    )
+
+    # First delivery arrives before DB commit -> payment_not_found and unmarked
+    st1, _, r1 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    assert_equal 200, st1
+    assert_equal "payment_not_found", JSON.parse(r1.join)["action"]
+
+    # Second delivery after commit succeeds and voids payment
+    stored_payment = MockPayment.new(
+      number: "P300",
+      state: "pending",
+      amount: BigDecimal("15.00"),
+      currency: "USD",
+      response_code: "inv_race_1",
+      paymos_metadata: { "invoice_id" => "inv_race_1" }
+    )
+    st2, _, r2 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    assert_equal 200, st2
+    assert_equal "payment_voided", JSON.parse(r2.join)["action"]
+    assert_equal "void", stored_payment.state
+
+    # Handler raising exception returns generic 500 ProblemDetails without leaking internal detail
+    boom_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      on_event: ->(_evt, _res) { raise RuntimeError, "db password leaked: sk_test_internal_db_99" }
+    )
+    body_boom, sig_boom = signed_payload(
+      {
+        "event_id" => "evt_boom_1",
+        "event_type" => "invoice.confirming",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_boom_1" }
+      }
+    )
+    st_b, hdr_b, resp_b = boom_app.call(build_env(body: body_boom, headers: { "X-Webhook-Signature" => sig_boom }))
+    parsed_b = assert_problem_response(st_b, hdr_b, resp_b, expected_status: 500, expected_code: "internal_error")
+    refute_includes parsed_b["detail"], "db password"
+    refute_includes parsed_b["detail"], "sk_test_internal"
+  end
+
+  def test_rfc9110_plain_http_header_extraction_rejects_malformed_alias_and_duplicate
+    valid_sig = "t=#{NOW},v1=#{"a" * 64}"
+    val, err = SpreePaymos::Webhook.extract_signature_header({ "X-Webhook-Signature" => valid_sig })
+    assert_nil err
+    assert_equal valid_sig, val
+
+    # Duplicate case-variant headers rejected
+    _, err_dup = SpreePaymos::Webhook.extract_signature_header(
+      { "X-Webhook-Signature" => valid_sig, "x-webhook-signature" => valid_sig }
+    )
+    assert_equal "duplicate_signature_header", err_dup
+
+    # Malformed RFC 9110 header name rejected
+    _, err_bad_name = SpreePaymos::Webhook.extract_signature_header(
+      { "Bad Header Name" => "1", "X-Webhook-Signature" => valid_sig }
+    )
+    assert_equal "malformed_header_name", err_bad_name
+
+    # Alias header rejected
+    alias_name = "X-Paymos-" + "Signature"
+    _, err_alias = SpreePaymos::Webhook.extract_signature_header({ alias_name => valid_sig })
+    assert_equal "alias_header_rejected", err_alias
+  end
+
+  def test_l19_terminal_state_guards_prevent_invalid_state_machine_transitions
+    void_payment = MockPayment.new(
+      number: "P400",
+      state: "void",
+      amount: BigDecimal("25.00"),
+      currency: "USD",
+      response_code: "inv_void_1",
+      paymos_metadata: { "invoice_id" => "inv_void_1", "is_test" => true }
+    )
+    failed_payment = MockPayment.new(
+      number: "P401",
+      state: "failed",
+      amount: BigDecimal("25.00"),
+      currency: "USD",
+      response_code: "inv_failed_1",
+      paymos_metadata: { "invoice_id" => "inv_failed_1", "is_test" => true }
+    )
+
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      payment_finder: lambda { |inv_id, _|
+        return void_payment if inv_id == "inv_void_1"
+        return failed_payment if inv_id == "inv_failed_1"
+
+        nil
+      }
+    )
+
+    # invoice.paid arriving for an already-void payment does NOT call complete!
+    b1, s1 = signed_payload(
+      {
+        "event_id" => "evt_void_paid",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_void_1", "status" => "paid", "is_test" => true }
+      }
+    )
+    st1, _, r1 = app.call(build_env(body: b1, headers: { "X-Webhook-Signature" => s1 }))
+    assert_equal 200, st1
+    assert_equal "ignored_void_payment", JSON.parse(r1.join)["action"]
+    assert_equal "void", void_payment.state
+    assert_equal true, void_payment.paymos_metadata["settled_after_void"]
+
+    # invoice.expired arriving for an already-failed payment does NOT call failure!
+    b2, s2 = signed_payload(
+      {
+        "event_id" => "evt_already_failed",
+        "event_type" => "invoice.expired",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_failed_1", "status" => "expired", "is_test" => true }
+      }
+    )
+    st2, _, r2 = app.call(build_env(body: b2, headers: { "X-Webhook-Signature" => s2 }))
+    assert_equal 200, st2
+    assert_equal "already_failed", JSON.parse(r2.join)["action"]
+    assert_equal "failed", failed_payment.state
+  end
+end
