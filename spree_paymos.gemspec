@@ -29,6 +29,9 @@ Gem::Specification.new do |spec|
   end
   spec.require_paths = ["lib"]
 
+  # bigdecimal became a bundled gem (no longer a default gem) in Ruby 3.4+.
+  spec.add_dependency "bigdecimal", ">= 3.0"
+
   spec.metadata = {
     "homepage_uri" => "https://paymos.io/docs/server-sdks",
     "documentation_uri" => "https://paymos.io/docs/overview",
