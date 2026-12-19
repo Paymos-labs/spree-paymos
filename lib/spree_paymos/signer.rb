@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "base64"
 require "digest"
 require "openssl"
 require_relative "catalog"
@@ -348,7 +347,7 @@ module SpreePaymos
       body_hash = sha256_body_hash(body)
       canonical = "#{ts_str}\n#{upper_method}\n#{clean_path}\n#{query_str}\n#{body_hash}"
       digest = OpenSSL::HMAC.digest("SHA256", api_secret.encode(Encoding::UTF_8).b, canonical.encode(Encoding::UTF_8).b)
-      signature = Base64.strict_encode64(digest)
+      signature = [digest].pack("m0")
       authorization = "#{Catalog::AUTHORIZATION_SCHEME_PREFIX}#{api_key}:#{signature}"
       headers = {
         Catalog::AUTHORIZATION_HEADER => authorization,
