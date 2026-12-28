@@ -5,6 +5,15 @@ All notable changes to `spree_paymos` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this gem adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.0.1] - 2026-12-28
+
+- fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors
+
+### Security
+- Enforce strict environment (`live` vs `sandbox`) isolation and strict boolean `is_test` checks across `Spree::Gateway::Paymos`, `WebhookRackApp`, and standalone `on_event` callbacks (failing closed with HTTP 403 on cross-environment events).
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

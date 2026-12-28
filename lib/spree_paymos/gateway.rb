@@ -174,16 +174,21 @@ module SpreePaymos
 
       if invoice_id
         invoice = (api_client || client).get_invoice(invoice_id, validate_checkout_url: true)
+        binding_err = verify_invoice_environment_and_project(invoice)
+        if binding_err
+          return build_gateway_response(
+            false,
+            binding_err,
+            { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+          )
+        end
+
         status = invoice["status"].to_s
         failed_terminal = %w[expired cancelled underpaid].include?(status)
         return build_gateway_response(
           !failed_terminal,
           failed_terminal ? "Paymos invoice is #{status}" : "Paymos invoice authorized (#{status})",
-          {
-            "invoice_id" => invoice["invoice_id"],
-            "status" => status,
-            "payment_url" => invoice["payment_url"]
-          },
+          build_invoice_response_params(invoice, include_payment_url: true),
           authorization: invoice["invoice_id"]
         )
       end
@@ -191,14 +196,19 @@ module SpreePaymos
       order = opts[:order]
       if order
         invoice = create_invoice_for_order(order, payment: opts[:payment], api_client: api_client)
+        binding_err = verify_invoice_environment_and_project(invoice)
+        if binding_err
+          return build_gateway_response(
+            false,
+            binding_err,
+            { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+          )
+        end
+
         return build_gateway_response(
           true,
           "Paymos invoice created (pending payment)",
-          {
-            "invoice_id" => invoice["invoice_id"],
-            "status" => invoice["status"],
-            "payment_url" => invoice["payment_url"]
-          },
+          build_invoice_response_params(invoice, include_payment_url: true),
           authorization: invoice["invoice_id"]
         )
       end
@@ -213,14 +223,19 @@ module SpreePaymos
         validate_checkout_url: true
       )
 
+      binding_err = verify_invoice_environment_and_project(invoice)
+      if binding_err
+        return build_gateway_response(
+          false,
+          binding_err,
+          { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+        )
+      end
+
       build_gateway_response(
         true,
         "Paymos invoice created (pending payment)",
-        {
-          "invoice_id" => invoice["invoice_id"],
-          "status" => invoice["status"],
-          "payment_url" => invoice["payment_url"]
-        },
+        build_invoice_response_params(invoice, include_payment_url: true),
         authorization: invoice["invoice_id"]
       )
     rescue Error => e
@@ -228,7 +243,8 @@ module SpreePaymos
     end
 
     # Spree gateway interface: purchase MUST NEVER succeed for an unsettled invoice.
-    # Succeeds ONLY when an existing invoice_id is verified settled (paid or paid_over).
+    # Succeeds ONLY when an existing invoice_id is verified settled (paid or paid_over)
+    # and matches the gateway's active environment (is_test) and project_id.
     def purchase(_money_in_cents, _source, gateway_options = {})
       opts = symbolize_shallow(gateway_options)
       api_client = opts[:api_client]
@@ -243,16 +259,21 @@ module SpreePaymos
       end
 
       invoice = (api_client || client).get_invoice(invoice_id, validate_checkout_url: true)
+      binding_err = verify_invoice_environment_and_project(invoice)
+      if binding_err
+        return build_gateway_response(
+          false,
+          binding_err,
+          { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+        )
+      end
+
       status = invoice["status"].to_s
       settled = status == Catalog::InvoiceStatus::PAID || status == Catalog::InvoiceStatus::PAID_OVER
       build_gateway_response(
         settled,
         settled ? "Paymos invoice settled (#{status})" : "Paymos invoice is not settled (#{status})",
-        {
-          "invoice_id" => invoice["invoice_id"],
-          "status" => status,
-          "payment_url" => invoice["payment_url"]
-        },
+        build_invoice_response_params(invoice, include_payment_url: true),
         authorization: invoice["invoice_id"]
       )
     rescue Error => e
@@ -262,12 +283,21 @@ module SpreePaymos
     def capture(_money_in_cents, response_code, gateway_options = {})
       opts = symbolize_shallow(gateway_options)
       invoice = (opts[:api_client] || client).get_invoice(response_code, validate_checkout_url: true)
+      binding_err = verify_invoice_environment_and_project(invoice)
+      if binding_err
+        return build_gateway_response(
+          false,
+          binding_err,
+          { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+        )
+      end
+
       status = invoice["status"].to_s
       settled = status == Catalog::InvoiceStatus::PAID || status == Catalog::InvoiceStatus::PAID_OVER
       build_gateway_response(
         settled,
         settled ? "Paymos invoice confirmed (#{status})" : "Paymos invoice is not settled (#{status})",
-        { "invoice_id" => invoice["invoice_id"], "status" => status },
+        build_invoice_response_params(invoice, include_payment_url: false),
         authorization: invoice["invoice_id"]
       )
     rescue Error => e
@@ -303,9 +333,15 @@ module SpreePaymos
     end
 
     # Spree gateway interface: credit triggers Paymos server-calculated refund (POST /v1/refunds).
-    def credit(_money_in_cents, response_code, gateway_options = {})
+    # Paymos refunds the whole invoice only, so any other amount is refused before a refund is created.
+    def credit(money_in_cents, response_code, gateway_options = {})
       opts = symbolize_shallow(gateway_options)
       mode = (opts[:mode] || "full").to_s
+      if mode == "full"
+        refusal = partial_refund_refusal(money_in_cents, response_code, opts[:api_client] || client)
+        return build_gateway_response(false, refusal, {}) if refusal
+      end
+
       refund_ref =
         opts[:external_order_id] ||
         (opts[:originator].respond_to?(:id) ? "spree-refund-#{opts[:originator].id}" : nil) ||
@@ -340,7 +376,8 @@ module SpreePaymos
       deduplicator: nil,
       logger: nil,
       max_body_bytes: Catalog::DEFAULT_MAX_WEBHOOK_BODY_BYTES,
-      clock: nil
+      clock: nil,
+      expected_is_test: nil
     )
       WebhookRackApp.new(
         webhook_secret: preferred_value(:webhook_secret),
@@ -348,6 +385,7 @@ module SpreePaymos
         tolerance_seconds: preferred_value(:webhook_tolerance_seconds) || Catalog::DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
         project_id: preferred_value(:project_id),
         api_key: preferred_value(:api_key),
+        expected_is_test: expected_is_test,
         on_event: on_event,
         payment_finder: payment_finder,
         refund_finder: refund_finder,
@@ -365,6 +403,48 @@ module SpreePaymos
     end
 
     private
+
+    def strict_bool?(value)
+      value.is_a?(TrueClass) || value.is_a?(FalseClass)
+    end
+
+    def verify_invoice_environment_and_project(invoice)
+      return "Paymos invoice response is invalid." unless invoice.is_a?(Hash)
+
+      raw_is_test = invoice["is_test"]
+      unless strict_bool?(raw_is_test)
+        return "Paymos invoice is missing a boolean is_test flag."
+      end
+
+      expected_is_test = test_mode?
+      if raw_is_test != expected_is_test
+        return "Paymos invoice environment mismatch (expected is_test=#{expected_is_test}, got #{raw_is_test})."
+      end
+
+      expected_project = preferred_value(:project_id)
+      expected_project = expected_project.is_a?(String) ? expected_project.strip : ""
+      unless expected_project.empty?
+        actual_project = invoice["project_id"]
+        unless actual_project.is_a?(String) && !actual_project.strip.empty? && actual_project.strip == expected_project
+          return "Paymos invoice project_id mismatch (expected #{expected_project})."
+        end
+      end
+
+      nil
+    end
+
+    def build_invoice_response_params(invoice, include_payment_url: true)
+      params = {
+        "invoice_id" => invoice["invoice_id"],
+        "status" => invoice["status"].to_s,
+        "is_test" => invoice["is_test"]
+      }
+      params["payment_url"] = invoice["payment_url"] if include_payment_url
+      if invoice["project_id"].is_a?(String) && !invoice["project_id"].strip.empty?
+        params["project_id"] = invoice["project_id"].strip
+      end
+      params
+    end
 
     def preferred_value(name)
       getter = :"preferred_#{name}"
@@ -505,6 +585,26 @@ module SpreePaymos
       return "0.#{"0" * minor_units}" if dec == 0
 
       Payloads.format_amount_for_currency(dec, currency)
+    end
+
+    def partial_refund_refusal(money_in_cents, invoice_id, api_client)
+      invoice = api_client.get_invoice(invoice_id, validate_checkout_url: false)
+      # "full" returns everything the buyer sent, so on an overpaid invoice it is more than the order amount.
+      unless invoice["status"] == Catalog::InvoiceStatus::PAID
+        return "Paymos invoice #{invoice_id} is #{invoice["status"]}, so its refund would differ from the order amount. " \
+               "Nothing was refunded. Refund it in the Paymos dashboard."
+      end
+
+      order = invoice["order"]
+      unless order.is_a?(Hash) && order["amount"] && order["currency"]
+        return "Paymos did not return the invoice amount. Nothing was refunded."
+      end
+
+      requested = minor_units_to_decimal_string(money_in_cents, order["currency"])
+      return if BigDecimal(requested) == BigDecimal(order["amount"].to_s)
+
+      "Paymos can only refund the full #{order["amount"]} #{order["currency"]}. " \
+        "Nothing was refunded for the requested #{requested} #{order["currency"]}."
     end
 
     def minor_units_to_decimal_string(money_in_minor, currency)

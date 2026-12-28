@@ -38,6 +38,7 @@ class TestSpreeGateway < Minitest::Test
 
   def test_create_invoice_for_order_void_cancel_and_credit_via_mock_transport
     captured = []
+    invoice_status = "paid"
     mock_transport = lambda do |method, url, headers, body_bytes, _timeout, _max_bytes|
       captured << { method: method, url: url, headers: headers, body: body_bytes ? JSON.parse(body_bytes) : nil }
       case [method, URI.parse(url).path]
@@ -48,6 +49,7 @@ class TestSpreeGateway < Minitest::Test
             "invoice_id" => "inv_spree_order_1",
             "project_id" => "prj_spree_1",
             "status" => "awaiting_client",
+            "is_test" => true,
             "payment_url" => "https://checkout.paymos.io/invoice/inv_spree_order_1"
           ),
           headers: {}
@@ -56,6 +58,18 @@ class TestSpreeGateway < Minitest::Test
         SpreePaymos::Client::HttpResponse.new(
           status: 200,
           body: JSON.generate("invoice_id" => "inv_spree_order_1", "status" => "cancelled"),
+          headers: {}
+        )
+      when ["GET", "/v1/invoices/inv_spree_order_1"]
+        SpreePaymos::Client::HttpResponse.new(
+          status: 200,
+          body: JSON.generate(
+            "invoice_id" => "inv_spree_order_1",
+            "project_id" => "prj_spree_1",
+            "status" => invoice_status,
+            "is_test" => true,
+            "order" => { "external_id" => "R987654321-P112233", "amount" => "59", "currency" => "USD" }
+          ),
           headers: {}
         )
       when ["POST", "/v1/refunds"]
@@ -120,8 +134,25 @@ class TestSpreeGateway < Minitest::Test
     assert_equal "wdr_spree_ref_1", credit_resp.authorization
     assert_equal(
       { "invoice_id" => "inv_spree_order_1", "mode" => "full", "external_order_id" => "spree-refund-99" },
-      captured[3][:body]
+      captured.last[:body]
     )
+
+    # Any other amount is refused: "full" would pay the buyer more than the merchant asked for.
+    [1000, 5899, 5901].each do |cents|
+      sent = captured.length
+      partial = gw.credit(cents, "inv_spree_order_1", external_order_id: "spree-refund-100", api_client: api_client)
+      refute partial.success?
+      assert_match(/Nothing was refunded/, partial.message)
+      assert_equal ["GET"], captured[sent..].map { |request| request[:method] }
+    end
+
+    # On an overpaid invoice "full" returns the overpayment too, so even the order amount is refused.
+    invoice_status = "paid_over"
+    sent = captured.length
+    overpaid = gw.credit(5900, "inv_spree_order_1", external_order_id: "spree-refund-101", api_client: api_client)
+    refute overpaid.success?
+    assert_match(/Nothing was refunded/, overpaid.message)
+    assert_equal ["GET"], captured[sent..].map { |request| request[:method] }
   end
 
   def test_c3_authorize_creates_pending_invoice_and_purchase_fails_closed_unless_settled
@@ -137,7 +168,9 @@ class TestSpreeGateway < Minitest::Test
           status: 201,
           body: JSON.generate(
             "invoice_id" => "inv_unpaid_1",
+            "project_id" => "prj_spree_1",
             "status" => "awaiting_client",
+            "is_test" => true,
             "payment_url" => "https://checkout.paymos.io/invoice/inv_unpaid_1"
           ),
           headers: {}
@@ -148,7 +181,9 @@ class TestSpreeGateway < Minitest::Test
           status: 200,
           body: JSON.generate(
             "invoice_id" => inv_id,
+            "project_id" => "prj_spree_1",
             "status" => statuses.fetch(inv_id, "awaiting_payment"),
+            "is_test" => true,
             "payment_url" => "https://checkout.paymos.io/invoice/#{inv_id}"
           ),
           headers: {}
@@ -161,10 +196,12 @@ class TestSpreeGateway < Minitest::Test
     gw = make_gateway
     api_client = gw.client(transport: mock_transport, clock: -> { 1_700_000_000 })
 
-    # authorize creates pending invoice and succeeds for pending Spree authorization
+    # authorize creates pending invoice, persists is_test, and succeeds for pending Spree authorization
     auth_resp = gw.authorize(4700, nil, currency: "USD", order_id: "R100", api_client: api_client)
     assert auth_resp.success?
     assert_equal "inv_unpaid_1", auth_resp.authorization
+    assert_equal true, auth_resp.params["is_test"]
+    assert_equal "prj_spree_1", auth_resp.params["project_id"]
 
     # purchase without an invoice_id MUST fail closed (never mark unpaid order paid!)
     purch_no_id = gw.purchase(4700, nil, currency: "USD", order_id: "R100", api_client: api_client)
@@ -177,6 +214,103 @@ class TestSpreeGateway < Minitest::Test
     # purchase succeeds ONLY when invoice is verified paid or paid_over
     assert gw.purchase(4700, nil, invoice_id: "inv_paid_1", api_client: api_client).success?
     assert gw.purchase(4700, nil, invoice_id: "inv_over_1", api_client: api_client).success?
+  end
+
+  def test_gateway_enforces_strict_is_test_and_project_id_in_authorize_purchase_and_capture
+    live_gw = SpreePaymos::Gateway.new(
+      project_id: "prj_live_1",
+      api_key: TestHelpers.synth_live_key("pk", "spree_key"),
+      api_secret: TestHelpers.synth_live_secret("spree_secret"),
+      webhook_secret: "whsec_live_secret"
+    )
+    assert_equal false, live_gw.test_mode?
+
+    responses = {
+      "inv_sbx_paid" => {
+        "invoice_id" => "inv_sbx_paid",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "is_test" => true,
+        "payment_url" => "https://checkout.paymos.io/invoice/inv_sbx_paid"
+      },
+      "inv_missing_flag" => {
+        "invoice_id" => "inv_missing_flag",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "payment_url" => "https://checkout.paymos.io/invoice/inv_missing_flag"
+      },
+      "inv_string_flag" => {
+        "invoice_id" => "inv_string_flag",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "is_test" => "false",
+        "payment_url" => "https://checkout.paymos.io/invoice/inv_string_flag"
+      },
+      "inv_wrong_proj" => {
+        "invoice_id" => "inv_wrong_proj",
+        "project_id" => "prj_other_999",
+        "status" => "paid",
+        "is_test" => false,
+        "payment_url" => "https://checkout.paymos.io/invoice/inv_wrong_proj"
+      },
+      "inv_live_paid" => {
+        "invoice_id" => "inv_live_paid",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "is_test" => false,
+        "payment_url" => "https://checkout.paymos.io/invoice/inv_live_paid"
+      }
+    }
+
+    mock_transport = lambda do |method, url, _headers, _body_bytes, _timeout, _max_bytes|
+      path = URI.parse(url).path
+      if method == "POST" && path == "/v1/invoices"
+        SpreePaymos::Client::HttpResponse.new(
+          status: 201,
+          body: JSON.generate(
+            "invoice_id" => "inv_live_created",
+            "project_id" => "prj_live_1",
+            "status" => "awaiting_client",
+            "is_test" => false,
+            "payment_url" => "https://checkout.paymos.io/invoice/inv_live_created"
+          ),
+          headers: {}
+        )
+      elsif method == "GET" && path.start_with?("/v1/invoices/")
+        inv_id = path.delete_prefix("/v1/invoices/")
+        SpreePaymos::Client::HttpResponse.new(
+          status: 200,
+          body: JSON.generate(responses.fetch(inv_id)),
+          headers: {}
+        )
+      else
+        SpreePaymos::Client::HttpResponse.new(status: 404, body: "{}", headers: {})
+      end
+    end
+
+    api_client = live_gw.client(transport: mock_transport, clock: -> { 1_700_000_000 })
+
+    # authorize persists strict boolean is_test: false for live gateway
+    auth_created = live_gw.authorize(4700, nil, currency: "USD", order_id: "R200", api_client: api_client)
+    assert auth_created.success?
+    assert_equal false, auth_created.params["is_test"]
+    assert_equal "prj_live_1", auth_created.params["project_id"]
+
+    # sandbox, missing is_test, non-boolean is_test, and foreign project_id MUST fail in authorize, purchase, and capture
+    %w[inv_sbx_paid inv_missing_flag inv_string_flag inv_wrong_proj].each do |bad_id|
+      refute live_gw.authorize(4700, nil, invoice_id: bad_id, api_client: api_client).success?, "authorize #{bad_id}"
+      refute live_gw.purchase(4700, nil, invoice_id: bad_id, api_client: api_client).success?, "purchase #{bad_id}"
+      refute live_gw.capture(4700, bad_id, api_client: api_client).success?, "capture #{bad_id}"
+    end
+
+    # genuine live settled invoice matching project_id succeeds in purchase and capture
+    ok_purchase = live_gw.purchase(4700, nil, invoice_id: "inv_live_paid", api_client: api_client)
+    assert ok_purchase.success?
+    assert_equal false, ok_purchase.params["is_test"]
+
+    ok_capture = live_gw.capture(4700, "inv_live_paid", api_client: api_client)
+    assert ok_capture.success?
+    assert_equal false, ok_capture.params["is_test"]
   end
 
   def test_m17_spree_gateway_and_payment_method_fallback_sti_naming_and_registration

@@ -194,13 +194,14 @@ class TestWebhookRackApp < Minitest::Test
       "event_type" => "invoice.paid",
       "version" => 1,
       "occurred_at" => NOW,
-      "data" => { "invoice_id" => "inv_rot_1", "status" => "paid" }
+      "data" => { "invoice_id" => "inv_rot_1", "status" => "paid", "is_test" => true }
     }
 
     # tolerance_seconds: 0 accepts exact timestamp match and rejects 1s skew
     zero_tol_app = SpreePaymos::WebhookRackApp.new(
       webhook_secret: SECRET,
       previous_webhook_secret: PREV_SECRET,
+      expected_is_test: true,
       tolerance_seconds: 0,
       clock: -> { NOW }
     )
@@ -274,10 +275,36 @@ class TestWebhookRackApp < Minitest::Test
         }
       }
     )
-    st, _, resp = app.call(build_env(body: bad_env_body, headers: { "X-Webhook-Signature" => bad_env_sig }))
-    assert_equal 200, st
-    assert_equal "binding_mismatch", JSON.parse(resp.join)["action"]
+    st, hdr, resp = app.call(build_env(body: bad_env_body, headers: { "X-Webhook-Signature" => bad_env_sig }))
+    assert_problem_response(st, hdr, resp, expected_status: 403, expected_code: "environment_mismatch")
     assert_equal "checkout", payment.state
+
+    # 1b. A signed paid event for another amount, currency or project MUST NOT complete payment either
+    {
+      "amount" => { "order" => { "external_id" => "R100-P100", "amount" => "4.70", "currency" => "USD" } },
+      "currency" => { "order" => { "external_id" => "R100-P100", "amount" => "47.00", "currency" => "EUR" } },
+      "project" => { "project_id" => "prj_other" }
+    }.each do |name, change|
+      body, sig = signed_payload(
+        {
+          "event_id" => "evt_bad_#{name}",
+          "event_type" => "invoice.paid",
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => {
+            "invoice_id" => "inv_spree_1",
+            "project_id" => "prj_1",
+            "status" => "paid",
+            "is_test" => true,
+            "order" => { "external_id" => "R100-P100", "amount" => "47.00", "currency" => "USD" }
+          }.merge(change)
+        }
+      )
+      st, _, resp = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st, name
+      assert_equal "binding_mismatch", JSON.parse(resp.join)["action"], name
+      assert_equal "checkout", payment.state, name
+    end
 
     # 2. Valid invoice.paid transitions payment -> completed
     paid_body, paid_sig = signed_payload(
@@ -381,6 +408,7 @@ class TestWebhookRackApp < Minitest::Test
     stored_payment = nil
     app = SpreePaymos::WebhookRackApp.new(
       webhook_secret: SECRET,
+      api_key: "pk_test_key",
       clock: -> { NOW },
       payment_finder: ->(inv_id, _) { stored_payment && stored_payment.response_code == inv_id ? stored_payment : nil }
     )
@@ -391,7 +419,7 @@ class TestWebhookRackApp < Minitest::Test
         "event_type" => "invoice.cancelled",
         "version" => 1,
         "occurred_at" => NOW,
-        "data" => { "invoice_id" => "inv_race_1", "status" => "cancelled" }
+        "data" => { "invoice_id" => "inv_race_1", "status" => "cancelled", "is_test" => true }
       }
     )
 
@@ -407,7 +435,7 @@ class TestWebhookRackApp < Minitest::Test
       amount: BigDecimal("15.00"),
       currency: "USD",
       response_code: "inv_race_1",
-      paymos_metadata: { "invoice_id" => "inv_race_1" }
+      paymos_metadata: { "invoice_id" => "inv_race_1", "is_test" => true }
     )
     st2, _, r2 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
     assert_equal 200, st2
@@ -417,6 +445,7 @@ class TestWebhookRackApp < Minitest::Test
     # Handler raising exception returns generic 500 ProblemDetails without leaking internal detail
     boom_app = SpreePaymos::WebhookRackApp.new(
       webhook_secret: SECRET,
+      api_key: "pk_test_key",
       clock: -> { NOW },
       on_event: ->(_evt, _res) { raise RuntimeError, "db password leaked: sk_test_internal_db_99" }
     )
@@ -426,7 +455,7 @@ class TestWebhookRackApp < Minitest::Test
         "event_type" => "invoice.confirming",
         "version" => 1,
         "occurred_at" => NOW,
-        "data" => { "invoice_id" => "inv_boom_1" }
+        "data" => { "invoice_id" => "inv_boom_1", "is_test" => true }
       }
     )
     st_b, hdr_b, resp_b = boom_app.call(build_env(body: body_boom, headers: { "X-Webhook-Signature" => sig_boom }))
@@ -518,5 +547,199 @@ class TestWebhookRackApp < Minitest::Test
     assert_equal 200, st2
     assert_equal "already_failed", JSON.parse(r2.join)["action"]
     assert_equal "failed", failed_payment.state
+  end
+
+  def test_env_isolation_rejects_sandbox_in_live_missing_is_test_and_unconfigured_environment
+    live_key = TestHelpers.synth_live_key("pk", "spree_live_key")
+
+    # Boot-time validation rejects conflicting static api_key & expected_is_test
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, api_key: live_key, expected_is_test: true)
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: SECRET, expected_is_test: "false")
+    end
+
+    # 1. Live WebhookRackApp rejects signed sandbox invoice.paid (is_test: true) -> 403, never calls complete!
+    live_payment = MockPayment.new(
+      number: "P500",
+      state: "checkout",
+      amount: BigDecimal("99.00"),
+      currency: "USD",
+      response_code: "inv_live_500",
+      paymos_metadata: {
+        "invoice_id" => "inv_live_500",
+        "external_order_id" => "R500-P500",
+        "currency" => "USD",
+        "is_test" => false
+      }
+    )
+    on_event_calls = 0
+    live_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      project_id: "prj_live_1",
+      api_key: live_key,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { inv_id == "inv_live_500" ? live_payment : nil },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+
+    sbx_body, sbx_sig = signed_payload(
+      {
+        "event_id" => "evt_sbx_paid_in_live",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_live_500",
+          "project_id" => "prj_live_1",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "external_id" => "R500-P500", "amount" => "99.00", "currency" => "USD" }
+        }
+      }
+    )
+    st, hdr, resp = live_app.call(build_env(body: sbx_body, headers: { "X-Webhook-Signature" => sbx_sig }))
+    assert_problem_response(st, hdr, resp, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal "checkout", live_payment.state
+    assert_equal 0, on_event_calls
+
+    # 2. Missing, nil, string, and numeric data["is_test"] all fail closed with 400 invalid_payload
+    [
+      ["missing", {}],
+      ["nil", { "is_test" => nil }],
+      ["string_false", { "is_test" => "false" }],
+      ["string_true", { "is_test" => "true" }],
+      ["int_zero", { "is_test" => 0 }],
+      ["int_one", { "is_test" => 1 }]
+    ].each do |label, extra|
+      bad_body, bad_sig = signed_payload(
+        {
+          "event_id" => "evt_bad_istest_#{label}",
+          "event_type" => "invoice.paid",
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => {
+            "invoice_id" => "inv_live_500",
+            "project_id" => "prj_live_1",
+            "status" => "paid",
+            "order" => { "external_id" => "R500-P500", "amount" => "99.00", "currency" => "USD" }
+          }.merge(extra)
+        }
+      )
+      st_bad, hdr_bad, resp_bad = live_app.call(build_env(body: bad_body, headers: { "X-Webhook-Signature" => bad_sig }))
+      assert_problem_response(st_bad, hdr_bad, resp_bad, expected_status: 400, expected_code: "invalid_payload")
+      assert_equal "checkout", live_payment.state, label
+    end
+    assert_equal 0, on_event_calls
+
+    # 3. Fail-closed when WebhookRackApp has NO api_key / expected_is_test AND payment metadata has NO is_test
+    unpinned_payment = MockPayment.new(
+      number: "P501",
+      state: "checkout",
+      amount: BigDecimal("99.00"),
+      currency: "USD",
+      response_code: "inv_unpinned_501",
+      paymos_metadata: { "invoice_id" => "inv_unpinned_501" }
+    )
+    unpinned_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { inv_id == "inv_unpinned_501" ? unpinned_payment : nil },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+    unpinned_body, unpinned_sig = signed_payload(
+      {
+        "event_id" => "evt_unpinned_sbx",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_unpinned_501",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "amount" => "99.00", "currency" => "USD" }
+        }
+      }
+    )
+    st_u, hdr_u, resp_u = unpinned_app.call(build_env(body: unpinned_body, headers: { "X-Webhook-Signature" => unpinned_sig }))
+    assert_problem_response(st_u, hdr_u, resp_u, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal "checkout", unpinned_payment.state
+    assert_equal 0, on_event_calls
+
+    # O2 regression: standalone on_event-only mount with NO payment_finder/refund_finder/api_key/expected_is_test MUST fail closed 403
+    standalone_unpinned_calls = 0
+    standalone_unpinned_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      on_event: ->(_evt, _res) { standalone_unpinned_calls += 1 }
+    )
+    st_su, hdr_su, resp_su = standalone_unpinned_app.call(
+      build_env(body: unpinned_body, headers: { "X-Webhook-Signature" => unpinned_sig })
+    )
+    assert_problem_response(st_su, hdr_su, resp_su, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal 0, standalone_unpinned_calls
+
+    # 4. Direct WebhookProcessor.verify_common_bindings checks conflicting sources & missing flags
+    sandbox_meta_payment = MockPayment.new(
+      number: "P502",
+      state: "checkout",
+      amount: BigDecimal("10.00"),
+      currency: "USD",
+      response_code: "inv_sbx_meta",
+      paymos_metadata: { "invoice_id" => "inv_sbx_meta", "is_test" => true }
+    )
+    assert_equal(
+      "environment_mismatch",
+      SpreePaymos::WebhookProcessor.verify_common_bindings(
+        sandbox_meta_payment,
+        "invoice.paid",
+        { "invoice_id" => "inv_sbx_meta", "status" => "paid", "is_test" => true },
+        project_id: nil,
+        api_key: live_key
+      )
+    )
+    assert_equal(
+      "unconfigured_environment",
+      SpreePaymos::WebhookProcessor.verify_common_bindings(
+        unpinned_payment,
+        "invoice.paid",
+        { "invoice_id" => "inv_unpinned_501", "status" => "paid", "is_test" => false },
+        project_id: nil,
+        api_key: nil
+      )
+    )
+    assert_equal(
+      "missing_is_test",
+      SpreePaymos::WebhookProcessor.verify_common_bindings(
+        live_payment,
+        "invoice.paid",
+        { "invoice_id" => "inv_live_500", "project_id" => "prj_live_1", "status" => "paid" },
+        project_id: "prj_live_1",
+        api_key: live_key
+      )
+    )
+
+    # 5. Genuine live invoice.paid completes live payment cleanly
+    live_ok_body, live_ok_sig = signed_payload(
+      {
+        "event_id" => "evt_live_ok_500",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_live_500",
+          "project_id" => "prj_live_1",
+          "status" => "paid",
+          "is_test" => false,
+          "order" => { "external_id" => "R500-P500", "amount" => "99.00", "currency" => "USD" }
+        }
+      }
+    )
+    st_ok, _, resp_ok = live_app.call(build_env(body: live_ok_body, headers: { "X-Webhook-Signature" => live_ok_sig }))
+    assert_equal 200, st_ok
+    assert_equal "payment_completed", JSON.parse(resp_ok.join)["action"]
+    assert_equal "completed", live_payment.state
+    assert_equal 1, on_event_calls
   end
 end

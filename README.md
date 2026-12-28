@@ -60,7 +60,7 @@ gateway.credit(payment.display_amount.cents, payment.response_code, mode: "full"
 
 ### Mounting the RFC 9457 Webhook Endpoint
 
-Mount `SpreePaymos::WebhookRackApp` in `config/routes.rb` (compatible with Rack 2 & Rack 3, enforces `1 MiB` bounded streaming reads, constant-time dual-secret `X-Webhook-Signature` verification, RFC 9110 header validation, and uniform `401 invalid_signature` RFC 9457 `ProblemDetails` responses):
+Mount `SpreePaymos::WebhookRackApp` in `config/routes.rb` (compatible with Rack 2 & Rack 3, enforces `1 MiB` bounded streaming reads, constant-time dual-secret `X-Webhook-Signature` verification, RFC 9110 header validation, fail-closed strict boolean `is_test` & active-environment isolation, and uniform `401 invalid_signature` RFC 9457 `ProblemDetails` responses). Always pass `api_key:` (or `expected_is_test:`) and `project_id:` so sandbox deliveries cannot settle live payments:
 
 ```ruby
 # config/routes.rb
@@ -125,6 +125,7 @@ balances = payout_client.get_balances # => [{"currency" => "USDT", "available" =
 ## Development & Testing
 
 ```bash
+RUBYOPT="-w" ruby -Ilib test/run_all.rb
 RUBYOPT="-w" bundle exec rake test
 gem build spree_paymos.gemspec
 ```
