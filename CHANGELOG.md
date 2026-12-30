@@ -7,6 +7,10 @@ and this gem adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## [1.0.1] - 2026-12-28
 
 - fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors

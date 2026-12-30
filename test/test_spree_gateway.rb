@@ -79,7 +79,8 @@ class TestSpreeGateway < Minitest::Test
             "withdrawal_id" => "wdr_spree_ref_1",
             "invoice_id" => "inv_spree_order_1",
             "mode" => "full",
-            "status" => "created"
+            "status" => "created",
+            "is_test" => true
           ),
           headers: {}
         )
@@ -311,6 +312,123 @@ class TestSpreeGateway < Minitest::Test
     ok_capture = live_gw.capture(4700, "inv_live_paid", api_client: api_client)
     assert ok_capture.success?
     assert_equal false, ok_capture.params["is_test"]
+  end
+
+  def test_a10_06_credit_enforces_invoice_env_project_and_refund_strict_is_test
+    live_gw = SpreePaymos::Gateway.new(
+      project_id: "prj_live_1",
+      api_key: TestHelpers.synth_live_key("pk", "spree_credit_key"),
+      api_secret: TestHelpers.synth_live_secret("spree_credit_secret"),
+      webhook_secret: "whsec_live_secret"
+    )
+    assert_equal false, live_gw.test_mode?
+
+    refund_calls = 0
+    refund_response_payload = {
+      "withdrawal_id" => "wdr_live_1",
+      "invoice_id" => "inv_live_ok",
+      "mode" => "full",
+      "status" => "created",
+      "is_test" => false
+    }
+
+    invoices = {
+      "inv_sbx_credit" => {
+        "invoice_id" => "inv_sbx_credit",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "is_test" => true,
+        "order" => { "amount" => "47.00", "currency" => "USD" }
+      },
+      "inv_missing_flag_credit" => {
+        "invoice_id" => "inv_missing_flag_credit",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "order" => { "amount" => "47.00", "currency" => "USD" }
+      },
+      "inv_wrong_proj_credit" => {
+        "invoice_id" => "inv_wrong_proj_credit",
+        "project_id" => "prj_other",
+        "status" => "paid",
+        "is_test" => false,
+        "order" => { "amount" => "47.00", "currency" => "USD" }
+      },
+      "inv_live_ok" => {
+        "invoice_id" => "inv_live_ok",
+        "project_id" => "prj_live_1",
+        "status" => "paid",
+        "is_test" => false,
+        "order" => { "amount" => "47.00", "currency" => "USD" }
+      },
+      "inv_live_overpaid" => {
+        "invoice_id" => "inv_live_overpaid",
+        "project_id" => "prj_live_1",
+        "status" => "paid_over",
+        "is_test" => false,
+        "order" => { "amount" => "47.00", "currency" => "USD" }
+      }
+    }
+
+    mock_transport = lambda do |method, url, _headers, _body_bytes, _timeout, _max_bytes|
+      path = URI.parse(url).path
+      if method == "GET" && path.start_with?("/v1/invoices/")
+        inv_id = path.delete_prefix("/v1/invoices/")
+        SpreePaymos::Client::HttpResponse.new(status: 200, body: JSON.generate(invoices.fetch(inv_id)), headers: {})
+      elsif method == "POST" && path == "/v1/refunds"
+        refund_calls += 1
+        SpreePaymos::Client::HttpResponse.new(status: 201, body: JSON.generate(refund_response_payload), headers: {})
+      else
+        SpreePaymos::Client::HttpResponse.new(status: 404, body: "{}", headers: {})
+      end
+    end
+
+    api_client = live_gw.client(transport: mock_transport, clock: -> { 1_700_000_000 })
+
+    # Both mode="full" and mode="overpayment" MUST reject sandbox/missing-flag/wrong-project invoices BEFORE POST /v1/refunds
+    %w[inv_sbx_credit inv_missing_flag_credit inv_wrong_proj_credit].each do |bad_id|
+      %w[full overpayment].each do |mode|
+        resp = live_gw.credit(4700, bad_id, mode: mode, api_client: api_client)
+        refute resp.success?, "credit #{bad_id} mode=#{mode}"
+      end
+    end
+    assert_equal 0, refund_calls
+
+    # Strict refund["is_test"] check rejects missing, nil, string, int, or mismatched (true) values
+    [
+      refund_response_payload.reject { |k, _| k == "is_test" },
+      refund_response_payload.merge("is_test" => nil),
+      refund_response_payload.merge("is_test" => "false"),
+      refund_response_payload.merge("is_test" => 0),
+      refund_response_payload.merge("is_test" => true)
+    ].each do |bad_refund|
+      refund_response_payload = bad_refund
+      resp = live_gw.credit(4700, "inv_live_ok", mode: "full", api_client: api_client)
+      refute resp.success?, "expected failure for refund payload #{bad_refund.inspect}"
+      assert_match(/environment mismatch/, resp.message)
+    end
+
+    # Genuine live full & overpayment refunds with strict is_test: false succeed
+    refund_response_payload = {
+      "withdrawal_id" => "wdr_live_ok_full",
+      "invoice_id" => "inv_live_ok",
+      "mode" => "full",
+      "status" => "created",
+      "is_test" => false
+    }
+    ok_full = live_gw.credit(4700, "inv_live_ok", mode: "full", api_client: api_client)
+    assert ok_full.success?
+    assert_equal false, ok_full.params["is_test"]
+
+    refund_response_payload = {
+      "withdrawal_id" => "wdr_live_ok_over",
+      "invoice_id" => "inv_live_overpaid",
+      "mode" => "overpayment",
+      "status" => "created",
+      "is_test" => false
+    }
+    ok_over = live_gw.credit(500, "inv_live_overpaid", mode: "overpayment", api_client: api_client)
+    assert ok_over.success?
+    assert_equal false, ok_over.params["is_test"]
   end
 
   def test_m17_spree_gateway_and_payment_method_fallback_sti_naming_and_registration

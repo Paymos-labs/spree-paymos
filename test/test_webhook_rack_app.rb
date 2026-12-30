@@ -9,7 +9,7 @@ class TestWebhookRackApp < Minitest::Test
 
   MockPayment = Struct.new(:number, :state, :amount, :currency, :response_code, :paymos_metadata, keyword_init: true) do
     def complete!
-      raise "StateMachines::InvalidTransition" if state == "void"
+      raise "StateMachines::InvalidTransition" if %w[void failed invalid].include?(state)
 
       self.state = "completed"
     end
@@ -423,10 +423,9 @@ class TestWebhookRackApp < Minitest::Test
       }
     )
 
-    # First delivery arrives before DB commit -> payment_not_found and unmarked
-    st1, _, r1 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
-    assert_equal 200, st1
-    assert_equal "payment_not_found", JSON.parse(r1.join)["action"]
+    # First delivery arrives before DB commit -> payment_not_found returns retryable 503 and unmarks dedup (B9-12)
+    st1, hdr1, r1 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    assert_problem_response(st1, hdr1, r1, expected_status: 503, expected_code: "payment_not_found")
 
     # Second delivery after commit succeeds and voids payment
     stored_payment = MockPayment.new(
@@ -441,6 +440,48 @@ class TestWebhookRackApp < Minitest::Test
     assert_equal 200, st2
     assert_equal "payment_voided", JSON.parse(r2.join)["action"]
     assert_equal "void", stored_payment.state
+
+    # B9-12: refund_not_found also unmarks dedup and returns retryable 503 so retry after DB commit succeeds
+    stored_refund = nil
+    refund_race_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      api_key: "pk_test_key",
+      clock: -> { NOW },
+      refund_finder: ->(wdr_id, _inv_id, _ext_id) { stored_refund && stored_refund.transaction_id == wdr_id ? stored_refund : nil }
+    )
+    ref_body, ref_sig = signed_payload(
+      {
+        "event_id" => "evt_ref_race_1",
+        "event_type" => "withdrawal.completed",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "withdrawal_id" => "wdr_race_1",
+          "invoice_id" => "inv_race_1",
+          "external_order_id" => "spree-refund-race-1",
+          "type" => "refund",
+          "status" => "completed",
+          "is_test" => true
+        }
+      }
+    )
+    st_r1, hdr_r1, resp_r1 = refund_race_app.call(build_env(body: ref_body, headers: { "X-Webhook-Signature" => ref_sig }))
+    assert_problem_response(st_r1, hdr_r1, resp_r1, expected_status: 503, expected_code: "refund_not_found")
+
+    stored_refund = MockRefund.new(
+      transaction_id: "wdr_race_1",
+      state: "pending",
+      paymos_metadata: {
+        "withdrawal_id" => "wdr_race_1",
+        "invoice_id" => "inv_race_1",
+        "external_order_id" => "spree-refund-race-1",
+        "is_test" => true
+      }
+    )
+    st_r2, _, resp_r2 = refund_race_app.call(build_env(body: ref_body, headers: { "X-Webhook-Signature" => ref_sig }))
+    assert_equal 200, st_r2
+    assert_equal "refund_completed", JSON.parse(resp_r2.join)["action"]
+    assert_equal "completed", stored_refund.state
 
     # Handler raising exception returns generic 500 ProblemDetails without leaking internal detail
     boom_app = SpreePaymos::WebhookRackApp.new(
@@ -667,6 +708,53 @@ class TestWebhookRackApp < Minitest::Test
     assert_equal "checkout", unpinned_payment.state
     assert_equal 0, on_event_calls
 
+    # O2 & A10-06 regression: unpinned mounts MUST NEVER deliver unverified sandbox events to on_event
+    # even when payment_finder is present (invoice.confirming, non-refund withdrawal, unknown event).
+    unpinned_leak_calls = 0
+    unpinned_with_finder_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      require_known_event_type: false,
+      payment_finder: ->(inv_id, _) { inv_id == "inv_live_500" ? live_payment : nil },
+      on_event: ->(_evt, _res) { unpinned_leak_calls += 1 }
+    )
+    [
+      ["evt_a1006_confirming", "invoice.confirming", { "invoice_id" => "inv_live_500", "is_test" => true }],
+      ["evt_a1006_awaiting", "invoice.awaiting_payment", { "invoice_id" => "inv_live_500", "is_test" => true }],
+      ["evt_a1006_wdr", "withdrawal.completed", { "withdrawal_id" => "wdr_1", "status" => "completed", "is_test" => true }],
+      ["evt_a1006_custom", "custom.unknown", { "is_test" => true }]
+    ].each do |eid, etype, edata|
+      ebody, esig = signed_payload(
+        {
+          "event_id" => eid,
+          "event_type" => etype,
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => edata
+        }
+      )
+      st_leak, hdr_leak, resp_leak = unpinned_with_finder_app.call(
+        build_env(body: ebody, headers: { "X-Webhook-Signature" => esig })
+      )
+      assert_problem_response(st_leak, hdr_leak, resp_leak, expected_status: 403, expected_code: "environment_mismatch")
+    end
+    # R5-A8-04: transient payment_not_found in finder-only mode returns retryable 503 (never 403)
+    # and STILL never invokes on_event.
+    missing_body, missing_sig = signed_payload(
+      {
+        "event_id" => "evt_a1006_missing",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_unknown_999", "status" => "paid", "is_test" => true }
+      }
+    )
+    st_missing, hdr_missing, resp_missing = unpinned_with_finder_app.call(
+      build_env(body: missing_body, headers: { "X-Webhook-Signature" => missing_sig })
+    )
+    assert_problem_response(st_missing, hdr_missing, resp_missing, expected_status: 503, expected_code: "payment_not_found")
+    assert_equal 0, unpinned_leak_calls
+
     # O2 regression: standalone on_event-only mount with NO payment_finder/refund_finder/api_key/expected_is_test MUST fail closed 403
     standalone_unpinned_calls = 0
     standalone_unpinned_app = SpreePaymos::WebhookRackApp.new(
@@ -741,5 +829,630 @@ class TestWebhookRackApp < Minitest::Test
     assert_equal "payment_completed", JSON.parse(resp_ok.join)["action"]
     assert_equal "completed", live_payment.state
     assert_equal 1, on_event_calls
+  end
+
+  def test_finder_only_mount_returns_retryable_503_for_payment_not_found_and_refund_not_found
+    stored_payment = nil
+    stored_refund = nil
+    on_event_calls = 0
+
+    finder_only_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { stored_payment && stored_payment.response_code == inv_id ? stored_payment : nil },
+      refund_finder: ->(wdr_id, _inv_id, _ext_id) { stored_refund && stored_refund.transaction_id == wdr_id ? stored_refund : nil },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+
+    # 1. Payment not yet committed -> HTTP 503 payment_not_found (NOT 403), dedup unmarked, on_event NOT called
+    pay_body, pay_sig = signed_payload(
+      {
+        "event_id" => "evt_r5a804_pay_1",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_r5a804_1",
+          "status" => "paid",
+          "is_test" => false,
+          "order" => { "external_id" => "R600-P600", "amount" => "30.00", "currency" => "USD" }
+        }
+      }
+    )
+    st_p1, hdr_p1, resp_p1 = finder_only_app.call(build_env(body: pay_body, headers: { "X-Webhook-Signature" => pay_sig }))
+    assert_problem_response(st_p1, hdr_p1, resp_p1, expected_status: 503, expected_code: "payment_not_found")
+    assert_equal 0, on_event_calls
+
+    # Once local live payment commits, retry of SAME event_id verifies is_test from record and succeeds (200)
+    stored_payment = MockPayment.new(
+      number: "P600",
+      state: "checkout",
+      amount: BigDecimal("30.00"),
+      currency: "USD",
+      response_code: "inv_r5a804_1",
+      paymos_metadata: { "invoice_id" => "inv_r5a804_1", "external_order_id" => "R600-P600", "currency" => "USD", "is_test" => false }
+    )
+    st_p2, _, resp_p2 = finder_only_app.call(build_env(body: pay_body, headers: { "X-Webhook-Signature" => pay_sig }))
+    assert_equal 200, st_p2
+    assert_equal "payment_completed", JSON.parse(resp_p2.join)["action"]
+    assert_equal "completed", stored_payment.state
+    assert_equal 1, on_event_calls
+
+    # 2. Refund not yet committed -> HTTP 503 refund_not_found (NOT 403), dedup unmarked, on_event NOT called
+    ref_body, ref_sig = signed_payload(
+      {
+        "event_id" => "evt_r5a804_ref_1",
+        "event_type" => "withdrawal.completed",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "withdrawal_id" => "wdr_r5a804_1",
+          "invoice_id" => "inv_r5a804_1",
+          "external_order_id" => "spree-refund-r5a804-1",
+          "type" => "refund",
+          "status" => "completed",
+          "is_test" => false
+        }
+      }
+    )
+    st_r1, hdr_r1, resp_r1 = finder_only_app.call(build_env(body: ref_body, headers: { "X-Webhook-Signature" => ref_sig }))
+    assert_problem_response(st_r1, hdr_r1, resp_r1, expected_status: 503, expected_code: "refund_not_found")
+    assert_equal 1, on_event_calls
+
+    # Once local live refund commits, retry of SAME event_id verifies is_test from record and succeeds (200)
+    stored_refund = MockRefund.new(
+      transaction_id: "wdr_r5a804_1",
+      state: "pending",
+      paymos_metadata: {
+        "withdrawal_id" => "wdr_r5a804_1",
+        "invoice_id" => "inv_r5a804_1",
+        "external_order_id" => "spree-refund-r5a804-1",
+        "is_test" => false
+      }
+    )
+    st_r2, _, resp_r2 = finder_only_app.call(build_env(body: ref_body, headers: { "X-Webhook-Signature" => ref_sig }))
+    assert_equal 200, st_r2
+    assert_equal "refund_completed", JSON.parse(resp_r2.join)["action"]
+    assert_equal "completed", stored_refund.state
+    assert_equal 2, on_event_calls
+  end
+
+  def test_r6_a6_02_403_environment_failures_unmark_deduplicator_so_redelivery_is_not_poisoned
+    on_event_calls = 0
+
+    # 1. invalid_metadata_is_test (e.g., string "false" in payment metadata) -> 403 unmarks event_id
+    bad_meta_payment = MockPayment.new(
+      number: "P701",
+      state: "checkout",
+      amount: BigDecimal("40.00"),
+      currency: "USD",
+      response_code: "inv_r6a602_meta",
+      paymos_metadata: {
+        "invoice_id" => "inv_r6a602_meta",
+        "external_order_id" => "R701-P701",
+        "currency" => "USD",
+        "is_test" => "false"
+      }
+    )
+    meta_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { inv_id == "inv_r6a602_meta" ? bad_meta_payment : nil },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+
+    meta_body, meta_sig = signed_payload(
+      {
+        "event_id" => "evt_r6a602_invalid_meta",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_r6a602_meta",
+          "status" => "paid",
+          "is_test" => false,
+          "order" => { "external_id" => "R701-P701", "amount" => "40.00", "currency" => "USD" }
+        }
+      }
+    )
+
+    st1, hdr1, resp1 = meta_app.call(build_env(body: meta_body, headers: { "X-Webhook-Signature" => meta_sig }))
+    assert_problem_response(st1, hdr1, resp1, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal "checkout", bad_meta_payment.state
+    assert_equal 0, on_event_calls
+
+    # After fixing corrupt metadata to strict boolean false, redelivery of the SAME event_id succeeds (NOT duplicate!)
+    bad_meta_payment.paymos_metadata["is_test"] = false
+    st2, _, resp2 = meta_app.call(build_env(body: meta_body, headers: { "X-Webhook-Signature" => meta_sig }))
+    assert_equal 200, st2
+    parsed2 = JSON.parse(resp2.join)
+    assert_equal false, parsed2["duplicate"]
+    assert_equal "payment_completed", parsed2["action"]
+    assert_equal "completed", bad_meta_payment.state
+    assert_equal 1, on_event_calls
+
+    # 2. environment_mismatch from stored record metadata -> 403 unmarks event_id so redelivery after fix succeeds
+    mismatch_payment = MockPayment.new(
+      number: "P702",
+      state: "checkout",
+      amount: BigDecimal("55.00"),
+      currency: "USD",
+      response_code: "inv_r6a602_env",
+      paymos_metadata: {
+        "invoice_id" => "inv_r6a602_env",
+        "external_order_id" => "R702-P702",
+        "currency" => "USD",
+        "is_test" => true
+      }
+    )
+    mismatch_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      expected_is_test: false,
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { inv_id == "inv_r6a602_env" ? mismatch_payment : nil },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+
+    mismatch_body, mismatch_sig = signed_payload(
+      {
+        "event_id" => "evt_r6a602_env_mismatch",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_r6a602_env",
+          "status" => "paid",
+          "is_test" => false,
+          "order" => { "external_id" => "R702-P702", "amount" => "55.00", "currency" => "USD" }
+        }
+      }
+    )
+
+    st3, hdr3, resp3 = mismatch_app.call(build_env(body: mismatch_body, headers: { "X-Webhook-Signature" => mismatch_sig }))
+    assert_problem_response(st3, hdr3, resp3, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal "checkout", mismatch_payment.state
+    assert_equal 1, on_event_calls
+
+    # After correcting stored metadata to live (is_test: false), redelivery of the SAME event_id is NOT poisoned
+    mismatch_payment.paymos_metadata["is_test"] = false
+    st4, _, resp4 = mismatch_app.call(build_env(body: mismatch_body, headers: { "X-Webhook-Signature" => mismatch_sig }))
+    assert_equal 200, st4
+    parsed4 = JSON.parse(resp4.join)
+    assert_equal false, parsed4["duplicate"]
+    assert_equal "payment_completed", parsed4["action"]
+    assert_equal "completed", mismatch_payment.state
+    assert_equal 2, on_event_calls
+  end
+
+  def test_r9_a6_03_terminal_failed_invalid_and_void_payments_never_reopen_or_mutate_status
+    assert_includes SpreePaymos::WebhookProcessor::TERMINAL_PAYMENT_STATES, "invalid"
+
+    payments = {
+      "inv_term_failed" => MockPayment.new(
+        number: "P801",
+        state: "failed",
+        amount: BigDecimal("35.00"),
+        currency: "USD",
+        response_code: "inv_term_failed",
+        paymos_metadata: { "invoice_id" => "inv_term_failed", "status" => "expired", "is_test" => true }
+      ),
+      "inv_term_invalid" => MockPayment.new(
+        number: "P802",
+        state: "invalid",
+        amount: BigDecimal("35.00"),
+        currency: "USD",
+        response_code: "inv_term_invalid",
+        paymos_metadata: { "invoice_id" => "inv_term_invalid", "status" => "invalid", "is_test" => true }
+      ),
+      "inv_term_void" => MockPayment.new(
+        number: "P803",
+        state: "void",
+        amount: BigDecimal("35.00"),
+        currency: "USD",
+        response_code: "inv_term_void",
+        paymos_metadata: { "invoice_id" => "inv_term_void", "status" => "cancelled", "is_test" => true }
+      )
+    }
+
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      api_key: "pk_test_r9a603",
+      clock: -> { NOW },
+      payment_finder: ->(inv_id, _) { payments[inv_id] }
+    )
+
+    [
+      ["inv_term_failed", "failed", "expired", "invoice.paid", "paid", "ignored_terminal_payment"],
+      ["inv_term_failed", "failed", "expired", "invoice.paid_over", "paid_over", "ignored_terminal_payment"],
+      ["inv_term_invalid", "invalid", "invalid", "invoice.paid", "paid", "ignored_terminal_payment"],
+      ["inv_term_invalid", "invalid", "invalid", "invoice.paid_over", "paid_over", "ignored_terminal_payment"],
+      ["inv_term_void", "void", "cancelled", "invoice.paid", "paid", "ignored_void_payment"],
+      ["inv_term_void", "void", "cancelled", "invoice.paid_over", "paid_over", "ignored_void_payment"]
+    ].each_with_index do |(inv_id, expected_state, expected_meta_status, event_type, payload_status, expected_action), idx|
+      event_id = "evt_r9a603_#{idx}"
+      body, sig = signed_payload(
+        {
+          "event_id" => event_id,
+          "event_type" => event_type,
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => {
+            "invoice_id" => inv_id,
+            "status" => payload_status,
+            "is_test" => true,
+            "order" => { "amount" => "35.00", "currency" => "USD" },
+            "payment" => { "network" => "TRC20", "currency" => "USDT" }
+          }
+        }
+      )
+
+      status, _, resp = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, status, "#{inv_id} #{event_type}"
+      parsed = JSON.parse(resp.join)
+      assert_equal expected_action, parsed["action"], "#{inv_id} #{event_type}"
+      assert_equal false, parsed["duplicate"], "#{inv_id} #{event_type}"
+
+      payment = payments[inv_id]
+      assert_equal expected_state, payment.state, "#{inv_id} #{event_type}"
+      assert_equal expected_meta_status, payment.paymos_metadata["status"], "#{inv_id} #{event_type}"
+      assert_equal true, payment.paymos_metadata["settled_after_terminal"], "#{inv_id} #{event_type}"
+      assert_equal true, payment.paymos_metadata["settled_after_void"], "#{inv_id} #{event_type}" if expected_state == "void"
+      assert_includes payment.paymos_metadata["processed_event_ids"], event_id
+      refute payment.paymos_metadata.key?("network"), "must not mutate settlement metadata on terminal payment"
+
+      # Multi-worker DB-level dedup with a fresh in-memory deduplicator returns duplicate_event
+      fresh_app = SpreePaymos::WebhookRackApp.new(
+        webhook_secret: SECRET,
+        api_key: "pk_test_r9a603",
+        clock: -> { NOW },
+        payment_finder: ->(id, _) { payments[id] }
+      )
+      dup_status, _, dup_resp = fresh_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, dup_status
+      dup_parsed = JSON.parse(dup_resp.join)
+      assert_equal true, dup_parsed["duplicate"]
+      assert_equal "duplicate_event", dup_parsed["action"]
+    end
+
+    # invalid is in TERMINAL_PAYMENT_STATES so expired/cancelled webhooks also return ignored_terminal_payment
+    [
+      ["evt_r9a603_inv_exp", "invoice.expired", "expired"],
+      ["evt_r9a603_inv_canc", "invoice.cancelled", "cancelled"]
+    ].each do |eid, etype, estatus|
+      body, sig = signed_payload(
+        {
+          "event_id" => eid,
+          "event_type" => etype,
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => { "invoice_id" => "inv_term_invalid", "status" => estatus, "is_test" => true }
+        }
+      )
+      st, _, resp = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st
+      assert_equal "ignored_terminal_payment", JSON.parse(resp.join)["action"]
+      assert_equal "invalid", payments["inv_term_invalid"].state
+      assert_equal "invalid", payments["inv_term_invalid"].paymos_metadata["status"]
+    end
+  end
+
+  def test_r10_a4_01_foreign_dashboard_overpayment_refunds_foreign_invoices_and_terminal_refund_guards
+    on_event_calls = 0
+    refunds = {
+      "wdr_term_done" => MockRefund.new(
+        transaction_id: "wdr_term_done",
+        state: "completed",
+        paymos_metadata: {
+          "withdrawal_id" => "wdr_term_done",
+          "invoice_id" => "inv_spree_done",
+          "external_order_id" => "spree-refund-done",
+          "status" => "completed",
+          "is_test" => true
+        }
+      ),
+      "wdr_term_failed" => MockRefund.new(
+        transaction_id: "wdr_term_failed",
+        state: "failed",
+        paymos_metadata: {
+          "withdrawal_id" => "wdr_term_failed",
+          "invoice_id" => "inv_spree_fail",
+          "external_order_id" => "spree-refund-fail",
+          "status" => "failed",
+          "is_test" => true
+        }
+      ),
+      "wdr_term_cancelled" => MockRefund.new(
+        transaction_id: "wdr_term_cancelled",
+        state: "cancelled",
+        paymos_metadata: {
+          "withdrawal_id" => "wdr_term_cancelled",
+          "invoice_id" => "inv_spree_canc",
+          "external_order_id" => "spree-refund-canc",
+          "status" => "cancelled",
+          "is_test" => true
+        }
+      )
+    }
+
+    app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: SECRET,
+      project_id: "prj_spree_1",
+      api_key: "pk_test_r10a401",
+      clock: -> { NOW },
+      payment_finder: ->(_inv_id, _ext_id) { nil },
+      refund_finder: ->(wdr_id, _inv_id, _ext_id) { refunds[wdr_id] },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+
+    # 1. Foreign/Dashboard/overpayment refunds without local Spree::Refund -> HTTP 200 + dedup kept (zero 503 storms!)
+    [
+      [
+        "evt_r10_foreign_proj_ref",
+        "ignored_foreign_refund",
+        {
+          "withdrawal_id" => "wdr_other_prj",
+          "invoice_id" => "inv_other_prj",
+          "external_order_id" => "spree-refund-other-prj",
+          "project_id" => "prj_other_999",
+          "type" => "refund",
+          "mode" => "full",
+          "status" => "completed",
+          "is_test" => true
+        }
+      ],
+      [
+        "evt_r10_foreign_cms_ref",
+        "ignored_foreign_refund",
+        {
+          "withdrawal_id" => "wdr_woo_ref",
+          "invoice_id" => "inv_woo_1",
+          "external_order_id" => "woo-refund-101",
+          "type" => "refund",
+          "mode" => "full",
+          "status" => "completed",
+          "is_test" => true
+        }
+      ],
+      [
+        "evt_r10_dash_full_ref",
+        "observed_external_refund",
+        {
+          "withdrawal_id" => "wdr_dash_full",
+          "invoice_id" => "inv_spree_local_1",
+          "external_order_id" => "dashboard-manual-1",
+          "project_id" => "prj_spree_1",
+          "type" => "refund",
+          "mode" => "full",
+          "status" => "completed",
+          "is_test" => true
+        }
+      ],
+      [
+        "evt_r10_overpay_ref",
+        "observed_external_refund",
+        {
+          "withdrawal_id" => "wdr_overpay_1",
+          "invoice_id" => "inv_spree_local_1",
+          "external_order_id" => "spree-refund-overpay-1",
+          "project_id" => "prj_spree_1",
+          "type" => "refund",
+          "mode" => "overpayment",
+          "status" => "completed",
+          "is_test" => true
+        }
+      ]
+    ].each do |eid, expected_action, data|
+      body, sig = signed_payload(
+        {
+          "event_id" => eid,
+          "event_type" => "withdrawal.completed",
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => data
+        }
+      )
+      st1, _, r1 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st1, eid
+      assert_equal expected_action, JSON.parse(r1.join)["action"], eid
+
+      # Dedup remains marked on redelivery
+      st2, _, r2 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st2, "#{eid} dup"
+      assert_equal true, JSON.parse(r2.join)["duplicate"], "#{eid} dup"
+    end
+
+    # Genuine local Spree refund commit race (spree-refund-*, mode != overpayment, matching project) -> retryable 503
+    race_ref_body, race_ref_sig = signed_payload(
+      {
+        "event_id" => "evt_r10_local_ref_race",
+        "event_type" => "withdrawal.completed",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "withdrawal_id" => "wdr_local_race",
+          "invoice_id" => "inv_spree_local_1",
+          "external_order_id" => "spree-refund-777",
+          "project_id" => "prj_spree_1",
+          "type" => "refund",
+          "mode" => "full",
+          "status" => "completed",
+          "is_test" => true
+        }
+      }
+    )
+    st_rr, hdr_rr, resp_rr = app.call(build_env(body: race_ref_body, headers: { "X-Webhook-Signature" => race_ref_sig }))
+    assert_problem_response(st_rr, hdr_rr, resp_rr, expected_status: 503, expected_code: "refund_not_found")
+
+    # 2. Foreign invoice.* (project_id mismatch OR foreign external_order_id prefix) -> HTTP 200 + dedup kept
+    [
+      [
+        "evt_r10_foreign_inv_prj",
+        {
+          "invoice_id" => "inv_other_prj_1",
+          "project_id" => "prj_other_999",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "external_id" => "R900-P900", "amount" => "25.00", "currency" => "USD" }
+        }
+      ],
+      [
+        "evt_r10_foreign_inv_prefix",
+        {
+          "invoice_id" => "inv_other_woo_1",
+          "project_id" => "prj_spree_1",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "external_id" => "woo-order-555", "amount" => "25.00", "currency" => "USD" }
+        }
+      ]
+    ].each do |eid, data|
+      body, sig = signed_payload(
+        {
+          "event_id" => eid,
+          "event_type" => "invoice.paid",
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => data
+        }
+      )
+      st1, _, r1 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st1, eid
+      assert_equal "ignored_foreign_invoice", JSON.parse(r1.join)["action"], eid
+
+      st2, _, r2 = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st2, "#{eid} dup"
+      assert_equal true, JSON.parse(r2.join)["duplicate"], "#{eid} dup"
+    end
+
+    # Genuine local Spree invoice commit race (R901-P901, matching project) -> retryable 503
+    race_inv_body, race_inv_sig = signed_payload(
+      {
+        "event_id" => "evt_r10_local_inv_race",
+        "event_type" => "invoice.paid",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "invoice_id" => "inv_local_race_901",
+          "project_id" => "prj_spree_1",
+          "status" => "paid",
+          "is_test" => true,
+          "order" => { "external_id" => "R901-P901", "amount" => "25.00", "currency" => "USD" }
+        }
+      }
+    )
+    st_ri, hdr_ri, resp_ri = app.call(build_env(body: race_inv_body, headers: { "X-Webhook-Signature" => race_inv_sig }))
+    assert_problem_response(st_ri, hdr_ri, resp_ri, expected_status: 503, expected_code: "payment_not_found")
+    assert_equal 0, on_event_calls
+
+    # 3. Terminal refund status guards: block completed <-> failed/cancelled, allow withdrawal.completion_rewound
+    [
+      ["evt_r10_done_to_fail", "withdrawal.failed", "wdr_term_done", "inv_spree_done", "spree-refund-done", "failed", "completed"],
+      ["evt_r10_done_to_canc", "withdrawal.cancelled", "wdr_term_done", "inv_spree_done", "spree-refund-done", "cancelled", "completed"],
+      ["evt_r10_fail_to_done", "withdrawal.completed", "wdr_term_failed", "inv_spree_fail", "spree-refund-fail", "completed", "failed"],
+      ["evt_r10_canc_to_done", "withdrawal.completed", "wdr_term_cancelled", "inv_spree_canc", "spree-refund-canc", "completed", "cancelled"]
+    ].each do |eid, etype, wdr_id, inv_id, ext_id, payload_status, expected_state|
+      body, sig = signed_payload(
+        {
+          "event_id" => eid,
+          "event_type" => etype,
+          "version" => 1,
+          "occurred_at" => NOW,
+          "data" => {
+            "withdrawal_id" => wdr_id,
+            "invoice_id" => inv_id,
+            "external_order_id" => ext_id,
+            "project_id" => "prj_spree_1",
+            "type" => "refund",
+            "status" => payload_status,
+            "is_test" => true
+          }
+        }
+      )
+      st, _, r = app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+      assert_equal 200, st, eid
+      assert_equal "ignored_terminal_refund", JSON.parse(r.join)["action"], eid
+      assert_equal expected_state, refunds[wdr_id].state, eid
+      assert_equal expected_state, refunds[wdr_id].paymos_metadata["status"], eid
+    end
+
+    # withdrawal.completion_rewound MUST STILL work on a "completed" refund!
+    rewound_body, rewound_sig = signed_payload(
+      {
+        "event_id" => "evt_r10_done_rewound",
+        "event_type" => "withdrawal.completion_rewound",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => {
+          "withdrawal_id" => "wdr_term_done",
+          "invoice_id" => "inv_spree_done",
+          "external_order_id" => "spree-refund-done",
+          "project_id" => "prj_spree_1",
+          "type" => "refund",
+          "status" => "signed",
+          "is_test" => true
+        }
+      }
+    )
+    st_rw, _, r_rw = app.call(build_env(body: rewound_body, headers: { "X-Webhook-Signature" => rewound_sig }))
+    assert_equal 200, st_rw
+    assert_equal "refund_signed", JSON.parse(r_rw.join)["action"]
+    assert_equal "signed", refunds["wdr_term_done"].state
+    assert_equal "signed", refunds["wdr_term_done"].paymos_metadata["status"]
+    assert_equal true, refunds["wdr_term_done"].paymos_metadata["completion_rewound"]
+  end
+
+  def test_r10_a4_09_explicit_whsec_prefix_parity_with_unprefixed_compatibility
+    live_key = TestHelpers.synth_live_key("pk", "r10_live_key")
+    test_key = "pk_test_r10_test_key"
+
+    assert_equal :live, SpreePaymos::Redactor.webhook_secret_environment("whsec_live_abc")
+    assert_equal :sandbox, SpreePaymos::Redactor.webhook_secret_environment("whsec_test_abc")
+    assert_nil SpreePaymos::Redactor.webhook_secret_environment("whsec_generic_abc")
+
+    # Boot-time static rejection of explicit live/test prefix mismatch (primary & previous)
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_test_mismatch", api_key: live_key)
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_live_mismatch", api_key: test_key)
+    end
+    assert_raises(SpreePaymos::ConfigurationError) do
+      SpreePaymos::WebhookRackApp.new(
+        webhook_secret: "whsec_live_primary",
+        previous_webhook_secret: "whsec_test_prev",
+        api_key: live_key
+      )
+    end
+
+    # Matching explicit prefixes and generic unprefixed whsec_* are accepted
+    SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_live_ok", api_key: live_key)
+    SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_test_ok", api_key: test_key)
+    SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_generic_ok", api_key: live_key)
+    SpreePaymos::WebhookRackApp.new(webhook_secret: "whsec_generic_ok", api_key: test_key)
+
+    # Dynamic callable mismatch fails closed with 403 environment_mismatch strictly BEFORE dedup/on_event
+    on_event_calls = 0
+    dedup = SpreePaymos::Webhook::EventDeduplicator.new
+    dyn_app = SpreePaymos::WebhookRackApp.new(
+      webhook_secret: -> { "whsec_test_dynamic" },
+      api_key: -> { live_key },
+      deduplicator: dedup,
+      clock: -> { NOW },
+      on_event: ->(_evt, _res) { on_event_calls += 1 }
+    )
+    body, sig = signed_payload(
+      {
+        "event_id" => "evt_r10_dyn_whsec_mismatch",
+        "event_type" => "invoice.confirming",
+        "version" => 1,
+        "occurred_at" => NOW,
+        "data" => { "invoice_id" => "inv_dyn_1", "is_test" => false }
+      },
+      secret: "whsec_test_dynamic"
+    )
+    st, hdr, resp = dyn_app.call(build_env(body: body, headers: { "X-Webhook-Signature" => sig }))
+    assert_problem_response(st, hdr, resp, expected_status: 403, expected_code: "environment_mismatch")
+    assert_equal 0, on_event_calls
+    refute dedup.seen?("evt_r10_dyn_whsec_mismatch")
   end
 end

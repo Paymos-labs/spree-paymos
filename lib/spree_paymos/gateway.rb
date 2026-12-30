@@ -337,8 +337,20 @@ module SpreePaymos
     def credit(money_in_cents, response_code, gateway_options = {})
       opts = symbolize_shallow(gateway_options)
       mode = (opts[:mode] || "full").to_s
+      api_client = opts[:api_client] || client
+
+      invoice = api_client.get_invoice(response_code, validate_checkout_url: false)
+      binding_err = verify_invoice_environment_and_project(invoice)
+      if binding_err
+        return build_gateway_response(
+          false,
+          binding_err,
+          { "invoice_id" => invoice["invoice_id"], "status" => invoice["status"].to_s }
+        )
+      end
+
       if mode == "full"
-        refusal = partial_refund_refusal(money_in_cents, response_code, opts[:api_client] || client)
+        refusal = partial_refund_refusal(money_in_cents, response_code, api_client, invoice: invoice)
         return build_gateway_response(false, refusal, {}) if refusal
       end
 
@@ -351,8 +363,21 @@ module SpreePaymos
         invoice_id: response_code,
         external_order_id: refund_ref,
         mode: mode,
-        api_client: opts[:api_client]
+        api_client: api_client
       )
+      raw_refund_is_test = refund.is_a?(Hash) ? refund["is_test"] : nil
+      unless strict_bool?(raw_refund_is_test) && raw_refund_is_test == test_mode?
+        return build_gateway_response(
+          false,
+          "Paymos refund environment mismatch (expected is_test=#{test_mode?}, got #{raw_refund_is_test.inspect}).",
+          {
+            "withdrawal_id" => refund.is_a?(Hash) ? refund["withdrawal_id"] : nil,
+            "invoice_id" => refund.is_a?(Hash) ? refund["invoice_id"] : response_code,
+            "status" => refund.is_a?(Hash) ? refund["status"] : nil
+          }
+        )
+      end
+
       build_gateway_response(
         true,
         "Paymos refund initiated",
@@ -360,7 +385,8 @@ module SpreePaymos
           "withdrawal_id" => refund["withdrawal_id"],
           "invoice_id" => refund["invoice_id"],
           "mode" => refund["mode"],
-          "status" => refund["status"]
+          "status" => refund["status"],
+          "is_test" => raw_refund_is_test
         },
         authorization: refund["withdrawal_id"]
       )
@@ -587,8 +613,11 @@ module SpreePaymos
       Payloads.format_amount_for_currency(dec, currency)
     end
 
-    def partial_refund_refusal(money_in_cents, invoice_id, api_client)
-      invoice = api_client.get_invoice(invoice_id, validate_checkout_url: false)
+    def partial_refund_refusal(money_in_cents, invoice_id, api_client, invoice: nil)
+      invoice ||= api_client.get_invoice(invoice_id, validate_checkout_url: false)
+      binding_err = verify_invoice_environment_and_project(invoice)
+      return binding_err if binding_err
+
       # "full" returns everything the buyer sent, so on an overpaid invoice it is more than the order amount.
       unless invoice["status"] == Catalog::InvoiceStatus::PAID
         return "Paymos invoice #{invoice_id} is #{invoice["status"]}, so its refund would differ from the order amount. " \

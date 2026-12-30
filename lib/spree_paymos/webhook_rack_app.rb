@@ -26,7 +26,11 @@ module SpreePaymos
       "withdrawal.completion_rewound" => %w[signed].freeze
     }.freeze
 
-    TERMINAL_PAYMENT_STATES = %w[completed void].freeze
+    TERMINAL_PAYMENT_STATES = %w[completed void invalid].freeze
+    TERMINAL_REFUND_STATES = %w[completed failed cancelled].freeze
+    LOCAL_SPREE_INVOICE_ORDER_ID_RE = /\A(?:R[0-9][0-9A-Za-z_-]*|spree-[0-9A-Za-z_-]+)\z/
+    LOCAL_SPREE_REFUND_PREFIX = "spree-refund-"
+    IGNORED_FOREIGN_ACTIONS = %w[ignored_foreign_invoice ignored_foreign_refund observed_external_refund].freeze
     ENVIRONMENT_FAILURE_REASONS = %w[
       environment_mismatch
       unconfigured_environment
@@ -249,8 +253,78 @@ module SpreePaymos
       ""
     end
 
+    def refund_state(refund)
+      return refund.state.to_s.strip.downcase if refund.respond_to?(:state) && !refund.state.nil?
+      return refund[:state].to_s.strip.downcase if refund.is_a?(Hash) && !refund[:state].nil?
+
+      ""
+    end
+
+    def foreign_project?(data, project_id)
+      configured_project_id = project_id.is_a?(String) ? project_id.strip : ""
+      return false if configured_project_id.empty?
+
+      raw_project_id = data["project_id"]
+      raw_project_id.is_a?(String) && !raw_project_id.strip.empty? && raw_project_id.strip != configured_project_id
+    end
+
+    def foreign_invoice_event?(data, ext_id, project_id:)
+      return true if foreign_project?(data, project_id)
+      return false if ext_id.nil? || ext_id.empty?
+
+      !LOCAL_SPREE_INVOICE_ORDER_ID_RE.match?(ext_id)
+    end
+
+    def classify_missing_refund(data, ext_id, project_id:)
+      return "ignored_foreign_refund" if foreign_project?(data, project_id)
+
+      mode = data["mode"].is_a?(String) ? data["mode"].strip.downcase : ""
+      return "observed_external_refund" if mode == "overpayment"
+
+      if !ext_id.nil? && ext_id.start_with?(LOCAL_SPREE_REFUND_PREFIX)
+        return "refund_not_found"
+      end
+
+      configured_project_id = project_id.is_a?(String) ? project_id.strip : ""
+      raw_project_id = data["project_id"]
+      same_project = !configured_project_id.empty? &&
+                     raw_project_id.is_a?(String) &&
+                     raw_project_id.strip == configured_project_id
+      same_project ? "observed_external_refund" : "ignored_foreign_refund"
+    end
+
     def persist_record(record)
       record.save! if record.respond_to?(:save!)
+    end
+
+    def check_configured_environment(data, api_key:, expected_is_test: nil)
+      return [false, "missing_is_test"] unless data.key?("is_test") && !data["is_test"].nil?
+
+      webhook_is_test = data["is_test"]
+      return [false, "invalid_is_test"] unless strict_bool?(webhook_is_test)
+
+      cfg_flags = []
+      unless expected_is_test.nil?
+        return [false, "invalid_expected_is_test"] unless strict_bool?(expected_is_test)
+
+        cfg_flags << expected_is_test
+      end
+
+      if !api_key.nil? && !(api_key.is_a?(String) && api_key.strip.empty?)
+        cfg_is_test = configured_env_is_test(api_key)
+        return [false, "invalid_api_key_environment"] if cfg_is_test.nil?
+
+        cfg_flags << cfg_is_test
+      end
+
+      return [false, "environment_mismatch"] if cfg_flags.uniq.length > 1
+      unless cfg_flags.empty?
+        return [false, "environment_mismatch"] if webhook_is_test != cfg_flags.first
+
+        return [true, nil]
+      end
+
+      [false, nil]
     end
 
     # Apply a cryptographically verified canonical Paymos webhook event to Spree payment/refund models.
@@ -266,6 +340,20 @@ module SpreePaymos
       event_id = event_payload["event_id"].to_s
       event_type = event_payload["event_type"].to_s
       data = event_payload["data"].is_a?(Hash) ? event_payload["data"] : {}
+
+      cfg_env_verified, cfg_env_err = check_configured_environment(
+        data,
+        api_key: api_key,
+        expected_is_test: expected_is_test
+      )
+      unless cfg_env_err.nil?
+        return {
+          "handled" => false,
+          "action" => "binding_mismatch",
+          "reason" => cfg_env_err,
+          "event_type" => event_type
+        }
+      end
 
       result =
         case event_type
@@ -300,12 +388,28 @@ module SpreePaymos
           { "handled" => true, "action" => "acknowledged", "event_type" => event_type }
         end
 
-      blocked_env = result["action"] == "binding_mismatch" && (
-        ENVIRONMENT_FAILURE_REASONS.include?(result["reason"]) ||
-        result["reason"] == "missing_is_test" ||
-        result["reason"] == "invalid_is_test"
+      record_env_verified = result.delete("env_verified") == true
+      env_verified = cfg_env_verified || record_env_verified
+      not_found = result["action"] == "payment_not_found" || result["action"] == "refund_not_found"
+      ignored_foreign = IGNORED_FOREIGN_ACTIONS.include?(result["action"])
+
+      if !env_verified && !not_found && !ignored_foreign && result["action"] != "binding_mismatch"
+        result = {
+          "handled" => false,
+          "action" => "binding_mismatch",
+          "reason" => "unconfigured_environment",
+          "event_type" => event_type
+        }
+      end
+
+      blocked_env = !env_verified || (
+        result["action"] == "binding_mismatch" && (
+          ENVIRONMENT_FAILURE_REASONS.include?(result["reason"]) ||
+          result["reason"] == "missing_is_test" ||
+          result["reason"] == "invalid_is_test"
+        )
       )
-      if !blocked_env && on_event.respond_to?(:call)
+      if !blocked_env && !not_found && !ignored_foreign && on_event.respond_to?(:call)
         custom = on_event.call(event_payload, result)
         result = custom if custom.is_a?(Hash)
       end
@@ -318,7 +422,13 @@ module SpreePaymos
 
       invoice_id, ext_id = extract_invoice_identifiers(data)
       payment = payment_finder.call(invoice_id, ext_id)
-      return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type } if payment.nil?
+      if payment.nil?
+        if foreign_invoice_event?(data, ext_id, project_id: project_id)
+          return { "handled" => true, "action" => "ignored_foreign_invoice", "event_type" => event_type }
+        end
+
+        return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type }
+      end
 
       mismatch = verify_payment_bindings(
         payment, event_type, data,
@@ -329,7 +439,28 @@ module SpreePaymos
       end
 
       meta = read_metadata(payment)
-      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type } if processed_event?(meta, event_id)
+      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type, "env_verified" => true } if processed_event?(meta, event_id)
+
+      state = payment_state(payment)
+
+      # Never invoke payment.complete! or overwrite meta["status"] on terminal non-completed states
+      # (void/failed/invalid raise StateMachines::InvalidTransition in Spree 5 or would reopen dead payments).
+      if state == "void"
+        meta["settled_after_void"] = true
+        meta["settled_after_terminal"] = true
+        record_processed_event(meta, event_id)
+        write_metadata(payment, meta)
+        persist_record(payment)
+        return { "handled" => true, "action" => "ignored_void_payment", "event_type" => event_type, "env_verified" => true }
+      end
+
+      if state == "failed" || state == "invalid"
+        meta["settled_after_terminal"] = true
+        record_processed_event(meta, event_id)
+        write_metadata(payment, meta)
+        persist_record(payment)
+        return { "handled" => true, "action" => "ignored_terminal_payment", "event_type" => event_type, "env_verified" => true }
+      end
 
       meta["status"] = event_type == "invoice.paid_over" ? "paid_over" : "paid"
       meta["invoice_id"] = invoice_id if invoice_id && (meta["invoice_id"].nil? || meta["invoice_id"].empty?)
@@ -340,18 +471,9 @@ module SpreePaymos
       record_processed_event(meta, event_id)
       write_metadata(payment, meta)
 
-      state = payment_state(payment)
       if state == "completed"
         persist_record(payment)
-        return { "handled" => true, "action" => "already_completed", "event_type" => event_type }
-      end
-
-      # Never invoke payment.complete! on a void payment (raises StateMachines::InvalidTransition in Spree 5).
-      if state == "void"
-        meta["settled_after_void"] = true
-        write_metadata(payment, meta)
-        persist_record(payment)
-        return { "handled" => true, "action" => "ignored_void_payment", "event_type" => event_type }
+        return { "handled" => true, "action" => "already_completed", "event_type" => event_type, "env_verified" => true }
       end
 
       if payment.respond_to?(:complete!)
@@ -363,7 +485,7 @@ module SpreePaymos
         payment[:state] = "completed"
       end
 
-      { "handled" => true, "action" => "payment_completed", "event_type" => event_type }
+      { "handled" => true, "action" => "payment_completed", "event_type" => event_type, "env_verified" => true }
     end
 
     def handle_invoice_failed(event_id, event_type, data, project_id:, api_key:, expected_is_test: nil, payment_finder:)
@@ -371,7 +493,13 @@ module SpreePaymos
 
       invoice_id, ext_id = extract_invoice_identifiers(data)
       payment = payment_finder.call(invoice_id, ext_id)
-      return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type } if payment.nil?
+      if payment.nil?
+        if foreign_invoice_event?(data, ext_id, project_id: project_id)
+          return { "handled" => true, "action" => "ignored_foreign_invoice", "event_type" => event_type }
+        end
+
+        return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type }
+      end
 
       mismatch = verify_payment_bindings(
         payment, event_type, data,
@@ -382,15 +510,15 @@ module SpreePaymos
       end
 
       meta = read_metadata(payment)
-      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type } if processed_event?(meta, event_id)
+      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type, "env_verified" => true } if processed_event?(meta, event_id)
 
       state = payment_state(payment)
       if TERMINAL_PAYMENT_STATES.include?(state)
-        return { "handled" => true, "action" => "ignored_terminal_payment", "event_type" => event_type }
+        return { "handled" => true, "action" => "ignored_terminal_payment", "event_type" => event_type, "env_verified" => true }
       end
 
       if state == "failed"
-        return { "handled" => true, "action" => "already_failed", "event_type" => event_type }
+        return { "handled" => true, "action" => "already_failed", "event_type" => event_type, "env_verified" => true }
       end
 
       target_status = event_type == "invoice.underpaid" ? "underpaid" : "expired"
@@ -408,7 +536,7 @@ module SpreePaymos
       end
 
       action = target_status == "underpaid" ? "payment_underpaid" : "payment_expired"
-      { "handled" => true, "action" => action, "event_type" => event_type }
+      { "handled" => true, "action" => action, "event_type" => event_type, "env_verified" => true }
     end
 
     def handle_invoice_cancelled(event_id, event_type, data, project_id:, api_key:, expected_is_test: nil, payment_finder:)
@@ -416,7 +544,13 @@ module SpreePaymos
 
       invoice_id, ext_id = extract_invoice_identifiers(data)
       payment = payment_finder.call(invoice_id, ext_id)
-      return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type } if payment.nil?
+      if payment.nil?
+        if foreign_invoice_event?(data, ext_id, project_id: project_id)
+          return { "handled" => true, "action" => "ignored_foreign_invoice", "event_type" => event_type }
+        end
+
+        return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type }
+      end
 
       mismatch = verify_payment_bindings(
         payment, event_type, data,
@@ -427,15 +561,15 @@ module SpreePaymos
       end
 
       meta = read_metadata(payment)
-      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type } if processed_event?(meta, event_id)
+      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type, "env_verified" => true } if processed_event?(meta, event_id)
 
       state = payment_state(payment)
       if TERMINAL_PAYMENT_STATES.include?(state)
-        return { "handled" => true, "action" => "ignored_terminal_payment", "event_type" => event_type }
+        return { "handled" => true, "action" => "ignored_terminal_payment", "event_type" => event_type, "env_verified" => true }
       end
 
       if state == "failed"
-        return { "handled" => true, "action" => "already_failed", "event_type" => event_type }
+        return { "handled" => true, "action" => "already_failed", "event_type" => event_type, "env_verified" => true }
       end
 
       meta["status"] = "cancelled"
@@ -451,7 +585,7 @@ module SpreePaymos
         payment[:state] = "void"
       end
 
-      { "handled" => true, "action" => "payment_voided", "event_type" => event_type }
+      { "handled" => true, "action" => "payment_voided", "event_type" => event_type, "env_verified" => true }
     end
 
     def handle_invoice_paid_late(event_id, event_type, data, project_id:, api_key:, expected_is_test: nil, payment_finder:)
@@ -459,7 +593,13 @@ module SpreePaymos
 
       invoice_id, ext_id = extract_invoice_identifiers(data)
       payment = payment_finder.call(invoice_id, ext_id)
-      return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type } if payment.nil?
+      if payment.nil?
+        if foreign_invoice_event?(data, ext_id, project_id: project_id)
+          return { "handled" => true, "action" => "ignored_foreign_invoice", "event_type" => event_type }
+        end
+
+        return { "handled" => false, "action" => "payment_not_found", "event_type" => event_type }
+      end
 
       mismatch = verify_payment_bindings(
         payment, event_type, data,
@@ -470,7 +610,7 @@ module SpreePaymos
       end
 
       meta = read_metadata(payment)
-      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type } if processed_event?(meta, event_id)
+      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type, "env_verified" => true } if processed_event?(meta, event_id)
 
       # Additive observed late-payment fact ONLY: NEVER mutate payment.state automatically.
       raw_paid_late_at = data["paid_late_at"]
@@ -480,7 +620,7 @@ module SpreePaymos
       write_metadata(payment, meta)
       persist_record(payment)
 
-      { "handled" => true, "action" => "paid_late_noted", "event_type" => event_type }
+      { "handled" => true, "action" => "paid_late_noted", "event_type" => event_type, "env_verified" => true }
     end
 
     def handle_withdrawal_terminal(event_id, event_type, data, project_id:, api_key:, expected_is_test: nil, refund_finder:)
@@ -492,7 +632,14 @@ module SpreePaymos
       ext_id = data["external_order_id"].is_a?(String) && !data["external_order_id"].strip.empty? ? data["external_order_id"].strip : nil
 
       refund = refund_finder.call(wdr_id, inv_id, ext_id)
-      return { "handled" => false, "action" => "refund_not_found", "event_type" => event_type } if refund.nil?
+      if refund.nil?
+        missing_action = classify_missing_refund(data, ext_id, project_id: project_id)
+        if missing_action == "refund_not_found"
+          return { "handled" => false, "action" => "refund_not_found", "event_type" => event_type }
+        end
+
+        return { "handled" => true, "action" => missing_action, "event_type" => event_type }
+      end
 
       mismatch = verify_refund_bindings(
         refund, event_type, data,
@@ -503,7 +650,17 @@ module SpreePaymos
       end
 
       meta = read_metadata(refund)
-      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type } if processed_event?(meta, event_id)
+      return { "handled" => true, "action" => "duplicate_event", "event_type" => event_type, "env_verified" => true } if processed_event?(meta, event_id)
+
+      current_state = refund_state(refund)
+      meta_status = meta["status"].is_a?(String) ? meta["status"].strip.downcase : ""
+      if event_type != "withdrawal.completion_rewound" &&
+         (TERMINAL_REFUND_STATES.include?(current_state) || TERMINAL_REFUND_STATES.include?(meta_status))
+        record_processed_event(meta, event_id)
+        write_metadata(refund, meta)
+        persist_record(refund)
+        return { "handled" => true, "action" => "ignored_terminal_refund", "event_type" => event_type, "env_verified" => true }
+      end
 
       target_status = {
         "withdrawal.completed" => "completed",
@@ -513,6 +670,7 @@ module SpreePaymos
       }.fetch(event_type, "updated")
 
       meta["status"] = target_status
+      meta["completion_rewound"] = true if event_type == "withdrawal.completion_rewound"
       meta["withdrawal_id"] = wdr_id if wdr_id
       record_processed_event(meta, event_id)
       write_metadata(refund, meta)
@@ -523,7 +681,7 @@ module SpreePaymos
       end
       persist_record(refund)
 
-      { "handled" => true, "action" => "refund_#{target_status}", "event_type" => event_type }
+      { "handled" => true, "action" => "refund_#{target_status}", "event_type" => event_type, "env_verified" => true }
     end
   end
 
@@ -622,6 +780,25 @@ module SpreePaymos
 
       if static_env_flags.uniq.length > 1
         raise ConfigurationError, "api_key and expected_is_test must agree on the same environment."
+      end
+
+      unless static_env_flags.empty?
+        expected_env = static_env_flags.first ? :sandbox : :live
+        if static_secret
+          candidates = webhook_secret.is_a?(Array) ? webhook_secret : [webhook_secret]
+          candidates.each do |candidate|
+            Redactor.validate_webhook_secret_environment(candidate, expected_env)
+          rescue ArgumentError => e
+            raise ConfigurationError, e.message
+          end
+        end
+        if static_prev && !previous_webhook_secret.nil? && previous_webhook_secret != ""
+          begin
+            Redactor.validate_webhook_secret_environment(previous_webhook_secret, expected_env)
+          rescue ArgumentError => e
+            raise ConfigurationError, e.message
+          end
+        end
       end
 
       @webhook_secret = webhook_secret
@@ -799,6 +976,11 @@ module SpreePaymos
       end
 
       if cfg_flags.uniq.length > 1 ||
+         (!cfg_flags.empty? && !Redactor.webhook_secrets_match_environment?(
+           configured_secret,
+           previous_secret: configured_prev,
+           expected_is_test: cfg_flags.first
+         )) ||
          (!cfg_flags.empty? && data["is_test"] != cfg_flags.first) ||
          (cfg_flags.empty? && @payment_finder.nil? && @refund_finder.nil?)
         return problem_rack_response(
@@ -838,17 +1020,22 @@ module SpreePaymos
         )
       end
 
-      if outcome["action"] == "payment_not_found" || outcome["action"] == "refund_not_found"
-        @deduplicator.unmark(event_id)
-      end
-
       if outcome["action"] == "binding_mismatch" &&
          WebhookProcessor::ENVIRONMENT_FAILURE_REASONS.include?(outcome["reason"])
-        @deduplicator.unmark(event_id) if outcome["reason"] == "unconfigured_environment"
+        @deduplicator.unmark(event_id)
         return problem_rack_response(
           status: 403,
           code: "environment_mismatch",
           detail: "Webhook event environment does not match the configured or stored Paymos environment."
+        )
+      end
+
+      if outcome["action"] == "payment_not_found" || outcome["action"] == "refund_not_found"
+        @deduplicator.unmark(event_id)
+        return problem_rack_response(
+          status: 503,
+          code: outcome["action"],
+          detail: "Matching Spree payment or refund record is not yet available; retry delivery."
         )
       end
 

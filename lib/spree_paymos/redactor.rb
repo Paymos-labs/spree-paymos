@@ -357,6 +357,48 @@ module SpreePaymos
       secret
     end
 
+    def webhook_secret_environment(secret)
+      return nil unless secret.is_a?(String)
+
+      return :live if secret.start_with?("whsec_live_")
+      return :sandbox if secret.start_with?("whsec_test_")
+
+      nil
+    end
+
+    def validate_webhook_secret_environment(secret, expected_environment)
+      validate_webhook_secret(secret)
+      return secret if expected_environment.nil?
+
+      secret_env = webhook_secret_environment(secret)
+      if !secret_env.nil? && secret_env != expected_environment
+        raise ArgumentError,
+              "Webhook secret prefix (whsec_live_/whsec_test_) does not match the configured Paymos environment."
+      end
+
+      secret
+    end
+
+    def webhook_secrets_match_environment?(secret, previous_secret: nil, expected_is_test:)
+      return true if expected_is_test.nil?
+
+      expected_env = expected_is_test ? :sandbox : :live
+      candidates = []
+      if secret.is_a?(String)
+        candidates << secret unless secret.empty?
+      elsif secret.is_a?(Array)
+        secret.each { |item| candidates << item if item.is_a?(String) && !item.empty? }
+      end
+      if previous_secret.is_a?(String) && !previous_secret.empty?
+        candidates << previous_secret
+      end
+
+      candidates.all? do |candidate|
+        secret_env = webhook_secret_environment(candidate)
+        secret_env.nil? || secret_env == expected_env
+      end
+    end
+
     # -----------------------------------------------------------------------
     # Multi-pass O(N) escape decoder with exact original-character span maps
     # -----------------------------------------------------------------------
